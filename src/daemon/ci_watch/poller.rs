@@ -1748,7 +1748,7 @@ async fn check_and_remove_terminal_pr(
         "CI watcher removed: PR terminal (two consecutive observations)"
     );
     if merged {
-        crate::status_summary::auto_close_merged_tasks(ctx.home, ctx.branch);
+        crate::status_summary::auto_close_merged_tasks(ctx.home, ctx.repo, ctx.branch);
         crate::daemon::auto_release::auto_release_for_merged_branch(ctx.home, ctx.repo, ctx.branch);
         // Best-effort intent settlement. The watch is already being removed
         // above; if settlement fails, the intent file survives on disk and

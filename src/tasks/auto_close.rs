@@ -167,19 +167,17 @@ fn auto_close_on_report_with_mode(
         // released, mirroring the MCP task-done handler (tasks/handler.rs). Without
         // this, a review task closed by a terminal verdict (which has no PR of its
         // own) never enqueues an intent → its binding leaks (immortal review
-        // worktree). `assignee == reporter` was enforced above; repo="" → the
-        // sweeper derives it from the binding's source_repo.
+        // worktree). `assignee == reporter` was enforced above, so the lease is
+        // the reporter's own — never looked up by branch name (cross-repo).
         if let Some(binding) = crate::binding::read(home, reporter).filter(|binding| {
             completion_receipt.is_none() && binding["task_id"].as_str() == Some(correlation_id)
         }) {
-            if let Some(branch) = binding["branch"].as_str() {
-                crate::daemon::auto_release::enqueue_release_recompute(
-                    home,
-                    "",
-                    branch,
-                    "task_done",
-                );
-            }
+            crate::daemon::auto_release::enqueue_release_for_lease(
+                home,
+                reporter,
+                &binding,
+                "task_done",
+            );
         }
     }
     Ok(closed)

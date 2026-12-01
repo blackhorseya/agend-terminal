@@ -1050,7 +1050,7 @@ pub fn scan_and_emit_with(
         // feature watch first. Settle structured branch tasks on every merged
         // observation, including ledger-suppressed replay after a restart.
         if matches!(snapshot.merge_state, MergeState::Merged { .. }) {
-            crate::status_summary::auto_close_merged_tasks(home, &branch);
+            crate::status_summary::auto_close_merged_tasks(home, &repo, &branch);
         }
         if let Some((branch, event_kind)) = release_after_unlock {
             match event_kind {
