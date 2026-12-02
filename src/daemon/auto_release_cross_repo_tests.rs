@@ -259,3 +259,33 @@ fn merge_recompute_finds_same_repo_binding_after_cross_repo_hit_937() {
         let _ = std::fs::remove_dir_all(&home);
     }
 }
+
+/// -937：同 repo 同 branch 有多筆 binding（例如 implementer 與 reviewer 各自的 lease）時，
+/// merge recompute 對「每一筆」同 repo lease 都排入 intent，他 repo 的仍不碰。
+#[test]
+fn merge_recompute_enqueues_every_same_repo_binding_937() {
+    let home = tmp_home("xrepo-937-multi");
+    lease_side(&home, A, Some(BRANCH));
+    lease_side(&home, B, Some(BRANCH));
+    // 第二個 repo-a binding（同 repo、同 branch、不同 agent / task / worktree）。
+    let repo_a = home.join(format!("source-{}", A.0));
+    let extra_wt = home.join("extra-wt");
+    std::fs::create_dir_all(&extra_wt).unwrap();
+    crate::binding::bind_full(&home, "dev-a2", "t-a2", BRANCH, &extra_wt, &repo_a, false)
+        .expect("bind_full second same-repo binding");
+    seed_task_opt_branch(&home, "t-a2", "dev-a2", Some(BRANCH));
+
+    enqueue_release_recompute(&home, A.1, BRANCH, "merge");
+
+    let mut agents: Vec<String> = queued_intents(&home)
+        .into_iter()
+        .map(|i| i.lease.expect("CAS lease").agent)
+        .collect();
+    agents.sort();
+    assert_eq!(
+        agents,
+        vec!["dev-a".to_string(), "dev-a2".to_string()],
+        "同 repo 的每筆 binding 都要排入 intent，且不含 repo-b"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}

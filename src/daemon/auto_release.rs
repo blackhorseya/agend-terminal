@@ -986,29 +986,27 @@ fn is_worktree_clean(worktree: &Path) -> bool {
 /// use [`enqueue_release_for_lease`] instead — a branch name alone does not
 /// identify a lease across repos.
 pub(crate) fn enqueue_release_recompute(home: &Path, repo: &str, branch: &str, event_kind: &str) {
-    let Some(agent) =
-        // #2117 P3b: branch-only scan (source_repo="") — this caller does its own
-        // slug-based cross-repo guard below (repo_slug_from_binding vs event repo).
-        crate::binding::scan_existing_branch_binding(home, "", branch, /* exclude */ "")
-    else {
-        return; // no bound agent → nothing to release.
-    };
-    let Some(binding) = crate::binding::read(home, &agent) else {
-        return;
-    };
-    // codex gap ①a: cross-repo same-branch guard. `scan_existing_branch_binding`
-    // matches by BRANCH only, so for a same-named branch in a different repo it can
-    // resolve the WRONG agent. Verify the resolved binding's repo == the event's
-    // repo and skip the mismatch. Unconditional: an empty event repo matches no
-    // binding, so it fails closed.
-    let binding_repo = repo_slug_from_binding(&binding);
-    if binding_repo.as_deref() != Some(repo) {
-        tracing::debug!(agent = %agent, branch = %branch, event = %event_kind,
-            event_repo = %repo, binding_repo = ?binding_repo,
-            "auto_release: bound branch's repo != event repo (cross-repo same-branch) — skip");
-        return;
+    // -937: a branch name alone does not identify a lease across repos. Walk EVERY
+    // binding on this branch and enqueue only those whose repo == the event repo —
+    // the first same-named binding may belong to another repo, and stopping there
+    // would silently strand the correct lease. Every same-repo lease on the branch
+    // gets its own CAS-protected intent (each is gated again by the sweeper).
+    // An empty event repo matches no binding, so it fails closed.
+    let mut bindings: Vec<_> = crate::binding::binding_scan_all(home)
+        .into_iter()
+        .filter(|(_, b)| b.get("branch").and_then(|v| v.as_str()) == Some(branch))
+        .collect();
+    bindings.sort_by(|a, b| a.0.cmp(&b.0));
+    for (agent, binding) in bindings {
+        let binding_repo = repo_slug_from_binding(&binding);
+        if binding_repo.as_deref() != Some(repo) {
+            tracing::debug!(agent = %agent, branch = %branch, event = %event_kind,
+                event_repo = %repo, binding_repo = ?binding_repo,
+                "auto_release: bound branch's repo != event repo (cross-repo same-branch) — skip");
+            continue;
+        }
+        enqueue_lease_intent(home, &agent, &binding, Some(repo), branch, event_kind);
     }
-    enqueue_lease_intent(home, &agent, &binding, Some(repo), branch, event_kind);
 }
 
 /// Task-done events: the lease to recompute is the completing task owner's own
