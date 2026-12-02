@@ -311,3 +311,53 @@ fn old_foreign_terminal_task_is_not_evidence_after_owner_rebinds_936() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// P1+P2 合併行為：task 先在 repo-a dispatch（記錄 repo-a），之後重新 dispatch 到解析不到
+/// repo 的 source（記錄被清除），完成後 -936 必須把它當成「repo 不明」，不能再沿用舊的
+/// repo-a 記錄當完成證據。
+#[test]
+fn redispatch_to_unresolvable_repo_makes_terminal_task_unknown_for_936() {
+    let home = tmp_home("xrepo-936-redispatch");
+    let repo_a = itest_source_repo_at(&home.join("source-a"), A.1);
+    let src_none = home.join("source-none"); // 沒有 origin → 解析不到 slug
+    std::fs::create_dir_all(&src_none).unwrap();
+    std::process::Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .current_dir(&src_none)
+        .env("AGEND_GIT_BYPASS", "1")
+        .output()
+        .unwrap();
+    let wt = home.join("wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    seed_task_opt_branch(&home, "t-re", "dev-re", None);
+    let msg = crate::inbox::InboxMessage {
+        from: "lead".into(),
+        text: "do it".into(),
+        kind: Some("task".into()),
+        task_id: Some("t-re".into()),
+        timestamp: "2026-12-02T00:00:00Z".into(),
+        ..Default::default()
+    };
+    let params = serde_json::json!({
+        "from": "lead", "target": "dev-re", "kind": "task",
+        "task_id": "t-re", "branch": BRANCH,
+    });
+
+    crate::binding::bind_full(&home, "dev-re", "t-re", BRANCH, &wt, &repo_a, false).unwrap();
+    crate::api::handlers::messaging::track_dispatch(&home, &params, "lead", "dev-re", &msg);
+    task_done_via_handler(&home, "t-re");
+    assert!(
+        all_branch_tasks_done(&home, A.1, BRANCH),
+        "precondition: repo-a 的 dispatch 記錄 + 已完成 → 完成證據成立"
+    );
+
+    // 同 task 重新 dispatch 到解析不到 repo 的 source：舊記錄失效。
+    crate::binding::unbind(&home, "dev-re");
+    crate::binding::bind_full(&home, "dev-re", "t-re", BRANCH, &wt, &src_none, false).unwrap();
+    crate::api::handlers::messaging::track_dispatch(&home, &params, "lead", "dev-re", &msg);
+    assert!(
+        !all_branch_tasks_done(&home, A.1, BRANCH),
+        "重新 dispatch 後 repo 不明：不得再把舊記錄當成 repo-a 的完成證據"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
