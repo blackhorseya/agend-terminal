@@ -233,3 +233,29 @@ fn all_branch_tasks_done_counts_only_this_repo_936() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// -937：merge 事件的 branch scan 第一筆命中他 repo 時，仍須找到同 repo 的 binding。
+/// `read_dir` 順序不定，所以對 repo-a、repo-b 各發一次 merge；舊碼必有一次落空。
+#[test]
+fn merge_recompute_finds_same_repo_binding_after_cross_repo_hit_937() {
+    for target in [A, B] {
+        let home = tmp_home(&format!("xrepo-937-{}", target.0));
+        lease_side(&home, A, Some(BRANCH));
+        lease_side(&home, B, Some(BRANCH));
+
+        enqueue_release_recompute(&home, target.1, BRANCH, "merge");
+
+        let agents: Vec<String> = queued_intents(&home)
+            .into_iter()
+            .map(|i| i.lease.expect("CAS lease").agent)
+            .collect();
+        assert_eq!(
+            agents,
+            vec![target.0.to_string()],
+            "{} 的 merge 只能、且必須對 {} 的 lease 排入 release intent",
+            target.1,
+            target.0
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
