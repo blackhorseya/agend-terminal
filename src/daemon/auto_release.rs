@@ -234,6 +234,8 @@ fn close_grace_passed(closed_at: &str) -> bool {
 /// Fails closed (returns false) when:
 ///   - board enumeration or replay fails (cannot guarantee completeness)
 ///   - zero tasks match the branch (no evidence of completion)
+///   - no TERMINAL task is confirmed (via its owner's binding) to belong to THIS
+///     repo (-936: another repo's done task is not evidence)
 ///
 /// Tasks are branch-keyed (no `repo` field), so a same-named branch in a
 /// DIFFERENT repo could pollute the aggregation. We scope by deriving each
@@ -263,17 +265,51 @@ fn all_branch_tasks_done(home: &Path, repo: &str, branch: &str) -> bool {
         );
         return false;
     }
+    // The repo of a TERMINAL task must come from evidence that belongs to THAT task:
+    //  (a) the repo dispatch recorded on the task itself (metadata `repo`), else
+    //  (b) its owner's binding — but only when that binding is for this very task
+    //      (task_id equal) and branch. A binding describes the owner's CURRENT
+    //      lease; once the owner moved on to another task it says nothing about
+    //      where an older task ran.
+    //  (c) neither → repo unknown → not completion evidence (never mis-release).
+    let terminal_task_repo = |t: &crate::tasks::Task| -> Option<String> {
+        if let Some(r) = crate::tasks::task_repo(t) {
+            return Some(r.to_string());
+        }
+        t.assignee
+            .as_deref()
+            .and_then(|a| crate::binding::read(home, a))
+            .filter(|b| {
+                b.get("task_id").and_then(|v| v.as_str()) == Some(t.id.as_str())
+                    && b.get("branch").and_then(|v| v.as_str()) == Some(branch)
+            })
+            .and_then(|b| repo_slug_from_binding(&b))
+    };
+    // A PENDING task's repo is only knowable through its owner's live binding.
+    let owner_repo = |t: &crate::tasks::Task| {
+        t.assignee
+            .as_deref()
+            .and_then(|a| crate::binding::read(home, a))
+            .and_then(|b| repo_slug_from_binding(&b))
+    };
+    // -936: a TERMINAL task is completion evidence only when confirmed to belong
+    // to THIS repo. A done task on a same-named branch in another repo (or whose
+    // owner is already unbound) proves nothing about this repo's lease.
+    let confirmed_here = branch_tasks.iter().any(|t| {
+        t.status.is_terminal()
+            && terminal_task_repo(t).is_some_and(|r| r.eq_ignore_ascii_case(repo))
+    });
+    if !confirmed_here {
+        tracing::debug!(
+            branch = %branch, repo = %repo,
+            "all_branch_tasks_done: no terminal task confirmed in this repo — fail closed (cross-repo evidence ignored)"
+        );
+        return false;
+    }
     branch_tasks
         .iter()
         .filter(|t| !t.status.is_terminal())
-        .all(|t| {
-            let owner_repo = t
-                .assignee
-                .as_deref()
-                .and_then(|a| crate::binding::read(home, a))
-                .and_then(|b| repo_slug_from_binding(&b));
-            matches!(&owner_repo, Some(r) if r != repo)
-        })
+        .all(|t| matches!(owner_repo(t), Some(r) if r != repo))
 }
 
 /// #t-…24962-7: positively confirm a branch NEVER had any PR — `gh pr list
@@ -971,29 +1007,27 @@ fn is_worktree_clean(worktree: &Path) -> bool {
 /// use [`enqueue_release_for_lease`] instead — a branch name alone does not
 /// identify a lease across repos.
 pub(crate) fn enqueue_release_recompute(home: &Path, repo: &str, branch: &str, event_kind: &str) {
-    let Some(agent) =
-        // #2117 P3b: branch-only scan (source_repo="") — this caller does its own
-        // slug-based cross-repo guard below (repo_slug_from_binding vs event repo).
-        crate::binding::scan_existing_branch_binding(home, "", branch, /* exclude */ "")
-    else {
-        return; // no bound agent → nothing to release.
-    };
-    let Some(binding) = crate::binding::read(home, &agent) else {
-        return;
-    };
-    // codex gap ①a: cross-repo same-branch guard. `scan_existing_branch_binding`
-    // matches by BRANCH only, so for a same-named branch in a different repo it can
-    // resolve the WRONG agent. Verify the resolved binding's repo == the event's
-    // repo and skip the mismatch. Unconditional: an empty event repo matches no
-    // binding, so it fails closed.
-    let binding_repo = repo_slug_from_binding(&binding);
-    if binding_repo.as_deref() != Some(repo) {
-        tracing::debug!(agent = %agent, branch = %branch, event = %event_kind,
-            event_repo = %repo, binding_repo = ?binding_repo,
-            "auto_release: bound branch's repo != event repo (cross-repo same-branch) — skip");
-        return;
+    // -937: a branch name alone does not identify a lease across repos. Walk EVERY
+    // binding on this branch and enqueue only those whose repo == the event repo —
+    // the first same-named binding may belong to another repo, and stopping there
+    // would silently strand the correct lease. Every same-repo lease on the branch
+    // gets its own CAS-protected intent (each is gated again by the sweeper).
+    // An empty event repo matches no binding, so it fails closed.
+    let mut bindings: Vec<_> = crate::binding::binding_scan_all(home)
+        .into_iter()
+        .filter(|(_, b)| b.get("branch").and_then(|v| v.as_str()) == Some(branch))
+        .collect();
+    bindings.sort_by(|a, b| a.0.cmp(&b.0));
+    for (agent, binding) in bindings {
+        let binding_repo = repo_slug_from_binding(&binding);
+        if binding_repo.as_deref() != Some(repo) {
+            tracing::debug!(agent = %agent, branch = %branch, event = %event_kind,
+                event_repo = %repo, binding_repo = ?binding_repo,
+                "auto_release: bound branch's repo != event repo (cross-repo same-branch) — skip");
+            continue;
+        }
+        enqueue_lease_intent(home, &agent, &binding, Some(repo), branch, event_kind);
     }
-    enqueue_lease_intent(home, &agent, &binding, Some(repo), branch, event_kind);
 }
 
 /// Task-done events: the lease to recompute is the completing task owner's own

@@ -685,6 +685,14 @@ fn invariant_open_pr_is_not_releasable() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// -936：done task 只有在 owner 的 binding 證實屬於該 repo 時才算完成證據，
+/// 所以這類「單一 repo 的 done task」fixture 需讓 owner 綁到 `o/r`。
+fn bind_owner_to_repo(home: &Path, agent: &str, task_id: &str, branch: &str) {
+    let repo = itest_source_repo(home, "o/r");
+    crate::binding::bind_full(home, agent, task_id, branch, &home.join("wt"), &repo, false)
+        .expect("bind_full");
+}
+
 #[test]
 fn invariant_no_pr_polled_is_releasable_when_tasks_done() {
     // gh-poll ran, no PR found (pr_number 0) + task exists and is done →
@@ -693,6 +701,7 @@ fn invariant_no_pr_polled_is_releasable_when_tasks_done() {
     let home = tmp_home("inv-nopr");
     write_pr(&home, "feat/x", MergeState::NotReady, 0, true);
     seed_task(&home, "t-nopr", "dev", "feat/x", true);
+    bind_owner_to_repo(&home, "dev", "t-nopr", "feat/x");
     let (r, c) = releasable_by_invariant(&home, "o/r", "feat/x");
     assert!(r, "no-PR + all-tasks-done is releasable");
     assert_eq!(c, PrConfidence::QueriedNone);
@@ -720,6 +729,7 @@ fn queried_none_requires_successful_poll_986() {
     // P0 cross-lease: zero-task vacuous truth removed; a done task is required.
     let home = tmp_home("qn-986");
     seed_task(&home, "t-986", "dev", "feat/x", true);
+    bind_owner_to_repo(&home, "dev", "t-986", "feat/x");
     // Successful poll, pr_number 0 → positively no PR → releasable.
     write_pr(&home, "feat/x", MergeState::NotReady, 0, true);
     let (r, c) = releasable_by_invariant(&home, "o/r", "feat/x");

@@ -1605,6 +1605,88 @@ pub fn note_dispatch_settled(home: &Path, task_id: &str) {
     }
 }
 
+/// -938: metadata key under which dispatch records the canonical `owner/repo` slug
+/// a task works in. Tasks carry only a branch name, so once the owner's binding is
+/// gone nothing else says which repo a same-named branch belongs to. Absent on
+/// tasks created before this key existed — consumers MUST treat absence as
+/// "unknown" and keep their legacy behaviour.
+pub(crate) const TASK_REPO_METADATA_KEY: &str = "repo";
+
+/// -938: the repo recorded for `task`, if any (never an empty string).
+pub(crate) fn task_repo(task: &Task) -> Option<&str> {
+    task.metadata
+        .get(TASK_REPO_METADATA_KEY)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+/// -938: record the canonical `owner/repo` slug a dispatched task works in.
+/// Idempotent (same value → no event); an empty `repo` writes nothing — an
+/// unresolvable slug stays "unknown" rather than becoming an empty string.
+/// Returns `true` iff an event was appended.
+pub fn record_task_repo(home: &Path, task_id: &str, repo: &str) -> anyhow::Result<bool> {
+    if repo.is_empty() {
+        return Ok(false);
+    }
+    set_system_metadata(home, task_id, TASK_REPO_METADATA_KEY, repo)
+}
+
+/// -938: invalidate a previously recorded repo (a later dispatch could not resolve
+/// one). Stored as an empty string, which [`task_repo`] reads as "unknown". No-op
+/// when nothing is recorded, so an unresolved first dispatch writes no event.
+pub fn clear_task_repo(home: &Path, task_id: &str) -> anyhow::Result<bool> {
+    let routed = match load_routed(home, task_id) {
+        Ok(rt) => rt,
+        Err(_) => return Ok(false),
+    };
+    if task_repo(&routed.task).is_none() {
+        return Ok(false);
+    }
+    set_system_metadata(home, task_id, TASK_REPO_METADATA_KEY, "")
+}
+
+/// -939: metadata key carrying the reason a merged-branch auto-close was skipped.
+pub(crate) const AUTO_CLOSE_SKIPPED_METADATA_KEY: &str = "auto_close_skipped";
+
+/// -939: leave an observable diagnostic on `task_id` explaining why a merged-branch
+/// auto-close was skipped. Idempotent per message, so the periodic reconcile does
+/// not append a new event every sweep for an unchanged ambiguity.
+pub(crate) fn record_auto_close_skipped(
+    home: &Path,
+    task_id: &str,
+    reason: &str,
+) -> anyhow::Result<bool> {
+    set_system_metadata(home, task_id, AUTO_CLOSE_SKIPPED_METADATA_KEY, reason)
+}
+
+/// Write one string metadata key on the task's own board as `system:branch-link`.
+/// No-op (`false`) when the task is absent / unroutable or already holds `value`.
+fn set_system_metadata(home: &Path, task_id: &str, key: &str, value: &str) -> anyhow::Result<bool> {
+    if !task_id.starts_with("t-") {
+        return Ok(false);
+    }
+    let routed = match load_routed(home, task_id) {
+        Ok(rt) => rt,
+        Err(TaskRouteError::NotFound) => return Ok(false),
+        Err(e) => {
+            tracing::warn!(task_id, key, route_err = %e, "system metadata write skipped: task route unresolved");
+            return Ok(false);
+        }
+    };
+    if routed.task.metadata.get(key).and_then(|v| v.as_str()) == Some(value) {
+        return Ok(false);
+    }
+    let emitter = crate::task_events::InstanceName::from("system:branch-link");
+    let event = crate::task_events::TaskEvent::MetadataSet {
+        task_id: crate::task_events::TaskId(task_id.to_string()),
+        by: emitter.clone(),
+        key: key.to_string(),
+        value: serde_json::Value::String(value.to_string()),
+    };
+    crate::task_events::append_at(routed.board.path(), &emitter, event)?;
+    Ok(true)
+}
+
 /// Find tasks whose dispatch a report settled but which nobody closed.
 ///
 /// Scoped to `Claimed`/`InProgress` rather than "any non-terminal" on purpose:

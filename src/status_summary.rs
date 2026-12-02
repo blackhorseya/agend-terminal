@@ -191,6 +191,33 @@ fn is_bound_to_other_repo(
         .is_some_and(|bound| !bound.eq_ignore_ascii_case(repo))
 }
 
+/// -939: the distinct repos (sorted, first-seen spelling) that any task on the board
+/// (via its recorded repo) or any live binding ties to `branch`.
+fn branch_repo_evidence(home: &Path, tasks: &[crate::tasks::Task], branch: &str) -> Vec<String> {
+    let mut by_key: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut add = |slug: &str| {
+        by_key
+            .entry(slug.to_ascii_lowercase())
+            .or_insert_with(|| slug.to_string());
+    };
+    for t in tasks.iter().filter(|t| t.branch.as_deref() == Some(branch)) {
+        if let Some(r) = crate::tasks::task_repo(t) {
+            add(r);
+        }
+    }
+    for (_, binding) in crate::binding::binding_scan_all(home) {
+        if binding["branch"].as_str() != Some(branch) {
+            continue;
+        }
+        if let Some(slug) = binding["source_repo"].as_str().and_then(|src| {
+            crate::mcp::handlers::dispatch_hook::derive_repo_from_remote_pub(Path::new(src))
+        }) {
+            add(&slug);
+        }
+    }
+    by_key.into_values().collect()
+}
+
 /// Auto-close tasks whose branch merged. Exact structured branch links are
 /// authoritative, so every active task carrying the merged branch is closed.
 /// The legacy text-token fallback remains Verified-only and single-match.
@@ -259,7 +286,42 @@ pub fn auto_close_merged_tasks(home: &Path, repo: &str, branch: &str) {
         structured
     };
 
+    // -939: with the merge repo unknown, a same-named branch living in ≥2 repos makes
+    // the branch alone meaningless as identity. Collect every repo the board and the
+    // bindings tie to this branch; ≥2 distinct → ambiguous → close nothing.
+    let ambiguous_repos = if repo.is_empty() {
+        let repos = branch_repo_evidence(home, &tasks, branch);
+        if repos.len() >= 2 {
+            Some(repos)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     for task in candidates {
+        if let Some(repos) = &ambiguous_repos {
+            let reason = format!(
+                "merged-branch auto-close skipped: merge repo unresolved and branch '{branch}' exists in {} repos ({})",
+                repos.len(),
+                repos.join(", ")
+            );
+            tracing::warn!(task_id = %task.id, branch, repos = ?repos,
+                "{reason}");
+            let _ = crate::tasks::record_auto_close_skipped(home, &task.id, &reason);
+            continue;
+        }
+        // -938: dispatch recorded this task's repo — trust it even when the owner is
+        // already unbound. No record (legacy task) → fall through to the binding
+        // check and, failing that, close as before (#2037).
+        if let Some(task_repo) = crate::tasks::task_repo(task) {
+            if !repo.is_empty() && !task_repo.eq_ignore_ascii_case(repo) {
+                tracing::info!(task_id = %task.id, repo, task_repo, branch,
+                    "merged-branch auto-close skipped: task is recorded in another repo");
+                continue;
+            }
+        }
         if is_bound_to_other_repo(home, task, repo, branch) {
             tracing::info!(task_id = %task.id, repo, branch,
                 "merged-branch auto-close skipped: task is bound to the same branch in another repo");
@@ -865,3 +927,8 @@ teams:
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+#[path = "status_summary_repo_tests.rs"]
+mod repo_tests;
