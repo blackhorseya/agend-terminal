@@ -865,3 +865,8 @@ teams:
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+#[path = "status_summary_repo_tests.rs"]
+mod repo_tests;
