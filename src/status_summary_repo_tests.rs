@@ -232,3 +232,99 @@ fn seed_unbound_task_without_branch(home: &Path, id: &str, owner: &str) {
     )
     .unwrap();
 }
+
+// ── -939：merge repo 解析不到（空字串）時不得退回只比 branch 的 close ───────────────
+
+fn bind_in_repo(home: &Path, agent: &str, slug: &str) {
+    let src = home.join(format!("src-{agent}"));
+    std::fs::create_dir_all(&src).unwrap();
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec![
+            "remote",
+            "add",
+            "origin",
+            &format!("https://github.com/{slug}.git"),
+        ],
+    ] {
+        std::process::Command::new("git")
+            .args(&args)
+            .current_dir(&src)
+            .env("AGEND_GIT_BYPASS", "1")
+            .output()
+            .unwrap();
+    }
+    let wt = home.join(format!("wt-{agent}"));
+    std::fs::create_dir_all(&wt).unwrap();
+    crate::binding::bind_full(home, agent, "t-b", BRANCH, &wt, &src, false).unwrap();
+}
+
+/// 兩張 task 的 repo 記錄顯示同名 branch 存在於 ≥2 個 repo；merge repo 不明 → 都不關，
+/// 並在 task 上留下可觀測的診斷。
+#[test]
+fn unknown_merge_repo_with_branch_in_two_repos_skips_and_leaves_diagnostic_939() {
+    let home = tmp_home("939-ambig");
+    seed_unbound_task(&home, "t-x", Some("owner/repo-a"));
+    seed_unbound_task(&home, "t-y", Some("owner/repo-b"));
+
+    auto_close_merged_tasks(&home, "", BRANCH);
+
+    for id in ["t-x", "t-y"] {
+        assert_ne!(
+            status_of(&home, id),
+            TaskStatus::Done,
+            "{id}: repo 不明且同名 branch 跨 repo → 不得只憑 branch 關閉"
+        );
+        let diag = crate::tasks::list_all(&home)
+            .into_iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.metadata.get("auto_close_skipped").cloned())
+            .unwrap_or_default();
+        let diag = diag.as_str().unwrap_or_default();
+        assert!(
+            diag.contains(BRANCH) && diag.contains("owner/repo-a") && diag.contains("owner/repo-b"),
+            "{id}: 必須留下含 branch 與涉及 repo 的診斷，實際：{diag:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// 歧義證據來自 binding（他 repo 的 agent 仍持有同名 branch）也算。
+#[test]
+fn unknown_merge_repo_with_cross_repo_bindings_skips_939() {
+    let home = tmp_home("939-binding");
+    seed_unbound_task(&home, "t-bind", None);
+    bind_in_repo(&home, "dev-a", "owner/repo-a");
+    bind_in_repo(&home, "dev-b", "owner/repo-b");
+
+    auto_close_merged_tasks(&home, "", BRANCH);
+
+    assert_ne!(
+        status_of(&home, "t-bind"),
+        TaskStatus::Done,
+        "binding 顯示同名 branch 在兩個 repo → 歧義，不得關閉"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// 無歧義：沒有任何 repo 證據、或所有證據只指向同一個 repo → 照舊關閉，
+/// 合法的 close 不會因為 repo 不明而永遠不發生。
+#[test]
+fn unknown_merge_repo_without_ambiguity_still_closes_939() {
+    let home = tmp_home("939-none");
+    seed_unbound_task(&home, "t-none", None);
+    auto_close_merged_tasks(&home, "", BRANCH);
+    assert_eq!(status_of(&home, "t-none"), TaskStatus::Done);
+
+    let home2 = tmp_home("939-one");
+    seed_unbound_task(&home2, "t-one", Some("owner/repo-a"));
+    bind_in_repo(&home2, "dev-a", "owner/repo-a");
+    auto_close_merged_tasks(&home2, "", BRANCH);
+    assert_eq!(
+        status_of(&home2, "t-one"),
+        TaskStatus::Done,
+        "證據只指向單一 repo → 無歧義，照關"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&home2);
+}
