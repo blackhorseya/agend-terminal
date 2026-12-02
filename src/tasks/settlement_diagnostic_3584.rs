@@ -309,10 +309,10 @@ fn signed_other_task_receipt_completion_3584(
         serde_json::to_value(super::load_routed(&home.0, &id).unwrap().record()).unwrap();
     let other_before =
         serde_json::to_value(super::load_routed(&home.0, other_id).unwrap().record()).unwrap();
-    crate::daemon::auto_release::enqueue_release_recompute(
+    crate::daemon::auto_release::enqueue_release_for_lease(
         &home.0,
-        "",
-        bound_branch,
+        "dev",
+        &binding,
         "existing-evidence",
     );
     let intents_before = release_intents(&home);

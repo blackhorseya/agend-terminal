@@ -779,15 +779,14 @@ fn handle_done(
                         // branch has no open PR and all its tasks are done, the
                         // sweeper releases the worktree (covers tasks that never
                         // produce a PR: RCA / design / spike). An open PR holds the
-                        // release until it terminates. (repo="" → sweeper derives it.)
-                        if let Some(branch) = binding["branch"].as_str() {
-                            crate::daemon::auto_release::enqueue_release_recompute(
-                                home,
-                                "",
-                                branch,
-                                "task_done",
-                            );
-                        }
+                        // release until it terminates. Targets the owner's own
+                        // lease: another repo may hold the same branch name.
+                        crate::daemon::auto_release::enqueue_release_for_lease(
+                            home,
+                            &owner,
+                            &binding,
+                            "task_done",
+                        );
                     }
                 }
                 // #1018/#78445-2 (d): a task reaching Done is terminal — clear BOTH

@@ -157,10 +157,46 @@ pub fn parse_task_entry(text: &str) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// Positive proof only: the assignee's live binding is on `branch`, belongs to
+/// this task, and its `source_repo` resolves to a repo other than `repo`. Any
+/// missing piece (unbound owner, unresolvable remote, different lease) returns
+/// false, so finished work still closes instead of lingering (#2037).
+fn is_bound_to_other_repo(
+    home: &Path,
+    task: &crate::tasks::Task,
+    repo: &str,
+    branch: &str,
+) -> bool {
+    if repo.is_empty() {
+        return false; // merged repo unknown → nothing to compare against.
+    }
+    let Some(binding) = task
+        .assignee
+        .as_deref()
+        .and_then(|a| crate::binding::read(home, a))
+    else {
+        return false;
+    };
+    let binding_task = binding["task_id"].as_str().unwrap_or("");
+    if binding["branch"].as_str() != Some(branch)
+        || !(binding_task.is_empty() || binding_task == task.id.as_str())
+    {
+        return false;
+    }
+    binding["source_repo"]
+        .as_str()
+        .and_then(|src| {
+            crate::mcp::handlers::dispatch_hook::derive_repo_from_remote_pub(Path::new(src))
+        })
+        .is_some_and(|bound| !bound.eq_ignore_ascii_case(repo))
+}
+
 /// Auto-close tasks whose branch merged. Exact structured branch links are
 /// authoritative, so every active task carrying the merged branch is closed.
 /// The legacy text-token fallback remains Verified-only and single-match.
-pub fn auto_close_merged_tasks(home: &Path, branch: &str) {
+/// `repo` is the merged PR's `owner/repo`; a task proven to be working on the
+/// same branch name in another repo is left alone.
+pub fn auto_close_merged_tasks(home: &Path, repo: &str, branch: &str) {
     let tasks = match crate::tasks::list_all_strict(home) {
         Ok(tasks) => tasks,
         Err(error) => {
@@ -224,6 +260,11 @@ pub fn auto_close_merged_tasks(home: &Path, branch: &str) {
     };
 
     for task in candidates {
+        if is_bound_to_other_repo(home, task, repo, branch) {
+            tracing::info!(task_id = %task.id, repo, branch,
+                "merged-branch auto-close skipped: task is bound to the same branch in another repo");
+            continue;
+        }
         let result = format!(
             "auto-closed: branch '{}' merged (status at close: {})",
             branch, task.status
@@ -402,7 +443,7 @@ teams:
         let branch = "fix/3584-project-board-merge";
         assert!(crate::tasks::link_branch_to_task(&home, &task_id, branch).unwrap());
 
-        auto_close_merged_tasks(&home, branch);
+        auto_close_merged_tasks(&home, "owner/repo", branch);
 
         let task = crate::tasks::list_all_strict(&home)
             .unwrap()
@@ -458,7 +499,7 @@ teams:
                 crate::tasks::link_branch_to_task(&hook_home, &hook_task_id, new_branch).unwrap()
             );
         });
-        auto_close_merged_tasks(&home, merged_branch);
+        auto_close_merged_tasks(&home, "owner/repo", merged_branch);
 
         let task = crate::tasks::list_all_strict(&home)
             .unwrap()
@@ -518,7 +559,7 @@ teams:
         seed_claimed_task(&home, "t-3584-unreadable", branch);
         std::fs::write(home.join("boards"), "not a directory").unwrap();
 
-        auto_close_merged_tasks(&home, branch);
+        auto_close_merged_tasks(&home, "owner/repo", branch);
 
         let task = crate::task_events::replay(&home)
             .unwrap()
@@ -549,7 +590,7 @@ teams:
             branch,
         );
 
-        auto_close_merged_tasks(&home, branch);
+        auto_close_merged_tasks(&home, "owner/repo", branch);
 
         for board in [
             home.clone(),
@@ -585,7 +626,7 @@ teams:
                 "description": "branch=sprint18-test-branch",
             }),
         );
-        auto_close_merged_tasks(&dir, "sprint18-test-branch");
+        auto_close_merged_tasks(&dir, "owner/repo", "sprint18-test-branch");
         let tasks = crate::tasks::list_all(&dir);
         let task = tasks.iter().find(|t| t.title == "test task").unwrap();
         assert_ne!(
@@ -636,7 +677,7 @@ teams:
         )
         .expect("seed claimed task");
         crate::tasks::link_branch_to_task(&dir, tid, "fix/2037-thing").expect("link");
-        auto_close_merged_tasks(&dir, "fix/2037-thing");
+        auto_close_merged_tasks(&dir, "owner/repo", "fix/2037-thing");
         let task = crate::tasks::list_all(&dir)
             .into_iter()
             .find(|t| t.id.as_str() == tid)
@@ -686,7 +727,7 @@ teams:
             crate::tasks::link_branch_to_task(&dir, task_id, branch).expect("link");
         }
 
-        auto_close_merged_tasks(&dir, branch);
+        auto_close_merged_tasks(&dir, "owner/repo", branch);
 
         let tasks = crate::tasks::list_all(&dir);
         for task_id in task_ids {
@@ -741,7 +782,7 @@ teams:
             ],
         )
         .expect("seed");
-        auto_close_merged_tasks(&dir, "fix/2037-other");
+        auto_close_merged_tasks(&dir, "owner/repo", "fix/2037-other");
         let task = crate::tasks::list_all(&dir)
             .into_iter()
             .find(|t| t.id.as_str() == tid)
@@ -811,7 +852,7 @@ teams:
         assert_eq!(task.status, TaskStatus::Verified);
         // Branch merges → auto-close finds the task via the structured field
         // (no branch token in title/description).
-        auto_close_merged_tasks(&dir, "fix/1942-widget");
+        auto_close_merged_tasks(&dir, "owner/repo", "fix/1942-widget");
         let task = crate::tasks::list_all(&dir)
             .into_iter()
             .find(|t| t.id.as_str() == tid)

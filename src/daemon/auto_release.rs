@@ -961,14 +961,15 @@ fn is_worktree_clean(worktree: &Path) -> bool {
 }
 
 /// t-worktree-leak (PR-1): enqueue a release-invariant recompute intent for the
-/// worktree bound to `branch`. Shared by the merge / close-unmerged / task-done
-/// events. The sweeper re-checks the invariant + TOCTOU CAS + dirty/opt-out
-/// before releasing, so this is lock-free (just a queue write) and safe to call
-/// from inside the pr_state scanner's post-flock region (#1617).
+/// worktree bound to `(repo, branch)`. Shared by the merge / close-unmerged
+/// events, which only know the PR's repo + branch. The sweeper re-checks the
+/// invariant + TOCTOU CAS + dirty/opt-out before releasing, so this is lock-free
+/// (just a queue write) and safe to call from inside the pr_state scanner's
+/// post-flock region (#1617).
 ///
-/// Eligibility (must-fix #5): only dispatch leases (binding carries a non-empty
-/// `task_id`) are enqueued; operator / inspection worktrees are left to the
-/// conservative force-reclaim backstop (PR-2).
+/// A caller that already knows WHOSE lease the event is about (task-done) must
+/// use [`enqueue_release_for_lease`] instead — a branch name alone does not
+/// identify a lease across repos.
 pub(crate) fn enqueue_release_recompute(home: &Path, repo: &str, branch: &str, event_kind: &str) {
     let Some(agent) =
         // #2117 P3b: branch-only scan (source_repo="") — this caller does its own
@@ -983,16 +984,49 @@ pub(crate) fn enqueue_release_recompute(home: &Path, repo: &str, branch: &str, e
     // codex gap ①a: cross-repo same-branch guard. `scan_existing_branch_binding`
     // matches by BRANCH only, so for a same-named branch in a different repo it can
     // resolve the WRONG agent. Verify the resolved binding's repo == the event's
-    // repo (when the caller supplied one) and skip the mismatch.
-    if !repo.is_empty() {
-        let binding_repo = repo_slug_from_binding(&binding);
-        if binding_repo.as_deref() != Some(repo) {
-            tracing::debug!(agent = %agent, branch = %branch, event = %event_kind,
-                event_repo = %repo, binding_repo = ?binding_repo,
-                "auto_release: bound branch's repo != event repo (cross-repo same-branch) — skip");
-            return;
-        }
+    // repo and skip the mismatch. Unconditional: an empty event repo matches no
+    // binding, so it fails closed.
+    let binding_repo = repo_slug_from_binding(&binding);
+    if binding_repo.as_deref() != Some(repo) {
+        tracing::debug!(agent = %agent, branch = %branch, event = %event_kind,
+            event_repo = %repo, binding_repo = ?binding_repo,
+            "auto_release: bound branch's repo != event repo (cross-repo same-branch) — skip");
+        return;
     }
+    enqueue_lease_intent(home, &agent, &binding, Some(repo), branch, event_kind);
+}
+
+/// Task-done events: the lease to recompute is the completing task owner's own
+/// `binding`, which the caller has already matched to the task id. Never re-derive
+/// the agent from the branch name — a same-named branch in another repo would
+/// resolve to someone else's lease, and the CAS snapshot would then be taken from
+/// that wrong lease and pass. The repo is left to the sweeper, which derives it
+/// from the binding's `source_repo`.
+///
+/// Eligibility (must-fix #5) is the same as the branch-keyed entry.
+pub(crate) fn enqueue_release_for_lease(
+    home: &Path,
+    agent: &str,
+    binding: &serde_json::Value,
+    event_kind: &str,
+) {
+    let Some(branch) = binding.get("branch").and_then(|v| v.as_str()) else {
+        return;
+    };
+    enqueue_lease_intent(home, agent, binding, None, branch, event_kind);
+}
+
+/// Eligibility (must-fix #5): only dispatch leases (binding carries a non-empty
+/// `task_id`) are enqueued; operator / inspection worktrees are left to the
+/// conservative force-reclaim backstop (PR-2).
+fn enqueue_lease_intent(
+    home: &Path,
+    agent: &str,
+    binding: &serde_json::Value,
+    repo: Option<&str>,
+    branch: &str,
+    event_kind: &str,
+) {
     let task_id = binding
         .get("task_id")
         .and_then(|v| v.as_str())
@@ -1010,16 +1044,14 @@ pub(crate) fn enqueue_release_recompute(home: &Path, repo: &str, branch: &str, e
         reviewed_head: None,
         enqueued_at: chrono::Utc::now().to_rfc3339(),
         event_kind: Some(event_kind.to_string()),
-        // Empty repo (e.g. the task-done caller, which lacks the gh slug) → None
-        // so the sweeper derives it from the binding's source_repo.
-        repo: (!repo.is_empty()).then(|| repo.to_string()),
+        repo: repo.map(String::from),
         branch: Some(branch.to_string()),
-        lease: Some(LeaseIdentity::from_binding(&agent, &binding)),
+        lease: Some(LeaseIdentity::from_binding(agent, binding)),
         // #3005: a fresh enqueue IS new evidence — never inherit a deferral.
         unknown_retry_after: None,
     };
     if let Err(e) = enqueue_intent(home, &intent) {
-        tracing::warn!(repo = %repo, branch = %branch, event = %event_kind, error = %e,
+        tracing::warn!(repo = ?repo, branch = %branch, event = %event_kind, error = %e,
             "auto_release: enqueue recompute intent failed");
     }
 }

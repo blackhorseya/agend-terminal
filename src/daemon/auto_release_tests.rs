@@ -855,7 +855,11 @@ fn intent_expiry_after_7_days() {
 // worktree is actually released or retained — not an injected-input unit test.
 
 fn itest_source_repo(home: &Path, slug: &str) -> std::path::PathBuf {
-    let dir = home.join("source-repo");
+    itest_source_repo_at(&home.join("source-repo"), slug)
+}
+
+fn itest_source_repo_at(dir: &Path, slug: &str) -> std::path::PathBuf {
+    let dir = dir.to_path_buf();
     std::fs::create_dir_all(&dir).unwrap();
     let url = format!("https://github.com/{slug}.git");
     for args in [
@@ -1732,3 +1736,6 @@ fn malformed_board_record_fails_closed() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[path = "auto_release_cross_repo_tests.rs"]
+mod cross_repo;

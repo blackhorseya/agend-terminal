@@ -116,7 +116,10 @@ pub(crate) fn reconcile_merged_subject_tasks(home: &Path) {
             crate::branch_sweep::pr_merge_status(repo, &default, subject_branch),
             crate::branch_sweep::PrMergeStatus::Merged
         ) {
-            crate::status_summary::auto_close_merged_tasks(home, subject_branch);
+            let slug = crate::mcp::handlers::dispatch_hook::derive_repo_from_remote_pub(repo)
+                .or_else(|| intent.scm_slug.clone())
+                .unwrap_or_default();
+            crate::status_summary::auto_close_merged_tasks(home, &slug, subject_branch);
         }
     }
 }
