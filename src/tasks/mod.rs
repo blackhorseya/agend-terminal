@@ -1625,26 +1625,49 @@ pub(crate) fn task_repo(task: &Task) -> Option<&str> {
 /// unresolvable slug stays "unknown" rather than becoming an empty string.
 /// Returns `true` iff an event was appended.
 pub fn record_task_repo(home: &Path, task_id: &str, repo: &str) -> anyhow::Result<bool> {
-    if repo.is_empty() || !task_id.starts_with("t-") {
+    if repo.is_empty() {
+        return Ok(false);
+    }
+    set_system_metadata(home, task_id, TASK_REPO_METADATA_KEY, repo)
+}
+
+/// -939: metadata key carrying the reason a merged-branch auto-close was skipped.
+pub(crate) const AUTO_CLOSE_SKIPPED_METADATA_KEY: &str = "auto_close_skipped";
+
+/// -939: leave an observable diagnostic on `task_id` explaining why a merged-branch
+/// auto-close was skipped. Idempotent per message, so the periodic reconcile does
+/// not append a new event every sweep for an unchanged ambiguity.
+pub(crate) fn record_auto_close_skipped(
+    home: &Path,
+    task_id: &str,
+    reason: &str,
+) -> anyhow::Result<bool> {
+    set_system_metadata(home, task_id, AUTO_CLOSE_SKIPPED_METADATA_KEY, reason)
+}
+
+/// Write one string metadata key on the task's own board as `system:branch-link`.
+/// No-op (`false`) when the task is absent / unroutable or already holds `value`.
+fn set_system_metadata(home: &Path, task_id: &str, key: &str, value: &str) -> anyhow::Result<bool> {
+    if !task_id.starts_with("t-") {
         return Ok(false);
     }
     let routed = match load_routed(home, task_id) {
         Ok(rt) => rt,
         Err(TaskRouteError::NotFound) => return Ok(false),
         Err(e) => {
-            tracing::warn!(task_id, route_err = %e, "task repo record skipped: task route unresolved");
+            tracing::warn!(task_id, key, route_err = %e, "system metadata write skipped: task route unresolved");
             return Ok(false);
         }
     };
-    if task_repo(&routed.task) == Some(repo) {
+    if routed.task.metadata.get(key).and_then(|v| v.as_str()) == Some(value) {
         return Ok(false);
     }
     let emitter = crate::task_events::InstanceName::from("system:branch-link");
     let event = crate::task_events::TaskEvent::MetadataSet {
         task_id: crate::task_events::TaskId(task_id.to_string()),
         by: emitter.clone(),
-        key: TASK_REPO_METADATA_KEY.to_string(),
-        value: serde_json::Value::String(repo.to_string()),
+        key: key.to_string(),
+        value: serde_json::Value::String(value.to_string()),
     };
     crate::task_events::append_at(routed.board.path(), &emitter, event)?;
     Ok(true)
