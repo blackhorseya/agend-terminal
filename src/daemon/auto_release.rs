@@ -234,6 +234,8 @@ fn close_grace_passed(closed_at: &str) -> bool {
 /// Fails closed (returns false) when:
 ///   - board enumeration or replay fails (cannot guarantee completeness)
 ///   - zero tasks match the branch (no evidence of completion)
+///   - no TERMINAL task is confirmed (via its owner's binding) to belong to THIS
+///     repo (-936: another repo's done task is not evidence)
 ///
 /// Tasks are branch-keyed (no `repo` field), so a same-named branch in a
 /// DIFFERENT repo could pollute the aggregation. We scope by deriving each
@@ -263,17 +265,30 @@ fn all_branch_tasks_done(home: &Path, repo: &str, branch: &str) -> bool {
         );
         return false;
     }
+    // A task's repo is only knowable through its owner's live binding.
+    let owner_repo = |t: &crate::tasks::Task| {
+        t.assignee
+            .as_deref()
+            .and_then(|a| crate::binding::read(home, a))
+            .and_then(|b| repo_slug_from_binding(&b))
+    };
+    // -936: a TERMINAL task is completion evidence only when confirmed to belong
+    // to THIS repo. A done task on a same-named branch in another repo (or whose
+    // owner is already unbound) proves nothing about this repo's lease.
+    let confirmed_here = branch_tasks
+        .iter()
+        .any(|t| t.status.is_terminal() && owner_repo(t).as_deref() == Some(repo));
+    if !confirmed_here {
+        tracing::debug!(
+            branch = %branch, repo = %repo,
+            "all_branch_tasks_done: no terminal task confirmed in this repo — fail closed (cross-repo evidence ignored)"
+        );
+        return false;
+    }
     branch_tasks
         .iter()
         .filter(|t| !t.status.is_terminal())
-        .all(|t| {
-            let owner_repo = t
-                .assignee
-                .as_deref()
-                .and_then(|a| crate::binding::read(home, a))
-                .and_then(|b| repo_slug_from_binding(&b));
-            matches!(&owner_repo, Some(r) if r != repo)
-        })
+        .all(|t| matches!(owner_repo(t), Some(r) if r != repo))
 }
 
 /// #t-…24962-7: positively confirm a branch NEVER had any PR — `gh pr list
