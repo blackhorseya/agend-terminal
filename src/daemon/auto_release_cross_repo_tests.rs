@@ -289,3 +289,25 @@ fn merge_recompute_enqueues_every_same_repo_binding_937() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// -936（review P1）：他 repo 已完成的舊 task，其 owner 之後在 repo-a 開了新 task
+/// （binding 換成 repo-a、task_id 不同）。owner 的「現在」binding 不能回頭證明舊 task 屬於 repo-a。
+#[test]
+fn old_foreign_terminal_task_is_not_evidence_after_owner_rebinds_936() {
+    let home = tmp_home("xrepo-936-rebind");
+    lease_side(&home, A, None);
+    lease_side(&home, B, Some(BRANCH));
+    task_done_via_handler(&home, B.2);
+    // dev-b 完成 repo-b 的 t-b 之後，改在 repo-a 以另一個 task 工作。
+    crate::binding::unbind(&home, B.0);
+    let repo_a = home.join(format!("source-{}", A.0));
+    let wt = home.join("rebind-wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    crate::binding::bind_full(&home, B.0, "t-b-new", BRANCH, &wt, &repo_a, false).unwrap();
+
+    assert!(
+        !all_branch_tasks_done(&home, A.1, BRANCH),
+        "repo-b 的舊 terminal task 不得因 owner 現在綁在 repo-a 就被當成 repo-a 的完成證據"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
