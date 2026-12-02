@@ -778,8 +778,9 @@ pub(crate) fn track_dispatch(
             let _ = crate::tasks::link_branch_to_task(home, corr, branch);
             // -938: also record WHICH repo the branch lives in, from the target's
             // dispatch binding (same slug normalizer the merge path compares with).
-            // Unresolvable → nothing is written (stays "unknown", never "").
-            if let Some(repo) = crate::binding::read(home, target)
+            // An unresolvable repo must not leave an OLDER dispatch's value standing
+            // as fresh evidence: clear it back to "unknown" (never write "owner/").
+            let resolved = crate::binding::read(home, target)
                 .filter(|b| b["branch"].as_str() == Some(branch))
                 .and_then(|b| {
                     b["source_repo"].as_str().and_then(|src| {
@@ -787,9 +788,14 @@ pub(crate) fn track_dispatch(
                             std::path::Path::new(src),
                         )
                     })
-                })
-            {
-                let _ = crate::tasks::record_task_repo(home, corr, &repo);
+                });
+            match resolved {
+                Some(repo) => {
+                    let _ = crate::tasks::record_task_repo(home, corr, &repo);
+                }
+                None => {
+                    let _ = crate::tasks::clear_task_repo(home, corr);
+                }
             }
         }
         if kind_str == "task" {

@@ -1631,6 +1631,20 @@ pub fn record_task_repo(home: &Path, task_id: &str, repo: &str) -> anyhow::Resul
     set_system_metadata(home, task_id, TASK_REPO_METADATA_KEY, repo)
 }
 
+/// -938: invalidate a previously recorded repo (a later dispatch could not resolve
+/// one). Stored as an empty string, which [`task_repo`] reads as "unknown". No-op
+/// when nothing is recorded, so an unresolved first dispatch writes no event.
+pub fn clear_task_repo(home: &Path, task_id: &str) -> anyhow::Result<bool> {
+    let routed = match load_routed(home, task_id) {
+        Ok(rt) => rt,
+        Err(_) => return Ok(false),
+    };
+    if task_repo(&routed.task).is_none() {
+        return Ok(false);
+    }
+    set_system_metadata(home, task_id, TASK_REPO_METADATA_KEY, "")
+}
+
 /// -939: metadata key carrying the reason a merged-branch auto-close was skipped.
 pub(crate) const AUTO_CLOSE_SKIPPED_METADATA_KEY: &str = "auto_close_skipped";
 
