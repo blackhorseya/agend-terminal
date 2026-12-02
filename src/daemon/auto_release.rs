@@ -265,7 +265,27 @@ fn all_branch_tasks_done(home: &Path, repo: &str, branch: &str) -> bool {
         );
         return false;
     }
-    // A task's repo is only knowable through its owner's live binding.
+    // The repo of a TERMINAL task must come from evidence that belongs to THAT task:
+    //  (a) the repo dispatch recorded on the task itself (metadata `repo`), else
+    //  (b) its owner's binding — but only when that binding is for this very task
+    //      (task_id equal) and branch. A binding describes the owner's CURRENT
+    //      lease; once the owner moved on to another task it says nothing about
+    //      where an older task ran.
+    //  (c) neither → repo unknown → not completion evidence (never mis-release).
+    let terminal_task_repo = |t: &crate::tasks::Task| -> Option<String> {
+        if let Some(r) = crate::tasks::task_repo(t) {
+            return Some(r.to_string());
+        }
+        t.assignee
+            .as_deref()
+            .and_then(|a| crate::binding::read(home, a))
+            .filter(|b| {
+                b.get("task_id").and_then(|v| v.as_str()) == Some(t.id.as_str())
+                    && b.get("branch").and_then(|v| v.as_str()) == Some(branch)
+            })
+            .and_then(|b| repo_slug_from_binding(&b))
+    };
+    // A PENDING task's repo is only knowable through its owner's live binding.
     let owner_repo = |t: &crate::tasks::Task| {
         t.assignee
             .as_deref()
@@ -275,9 +295,10 @@ fn all_branch_tasks_done(home: &Path, repo: &str, branch: &str) -> bool {
     // -936: a TERMINAL task is completion evidence only when confirmed to belong
     // to THIS repo. A done task on a same-named branch in another repo (or whose
     // owner is already unbound) proves nothing about this repo's lease.
-    let confirmed_here = branch_tasks
-        .iter()
-        .any(|t| t.status.is_terminal() && owner_repo(t).as_deref() == Some(repo));
+    let confirmed_here = branch_tasks.iter().any(|t| {
+        t.status.is_terminal()
+            && terminal_task_repo(t).is_some_and(|r| r.eq_ignore_ascii_case(repo))
+    });
     if !confirmed_here {
         tracing::debug!(
             branch = %branch, repo = %repo,
