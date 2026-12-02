@@ -780,21 +780,26 @@ pub(crate) fn track_dispatch(
             // dispatch binding (same slug normalizer the merge path compares with).
             // An unresolvable repo must not leave an OLDER dispatch's value standing
             // as fresh evidence: clear it back to "unknown" (never write "owner/").
-            let resolved = crate::binding::read(home, target)
-                .filter(|b| b["branch"].as_str() == Some(branch))
-                .and_then(|b| {
-                    b["source_repo"].as_str().and_then(|src| {
-                        crate::mcp::handlers::dispatch_hook::derive_repo_from_remote_pub(
-                            std::path::Path::new(src),
-                        )
-                    })
-                });
-            match resolved {
-                Some(repo) => {
-                    let _ = crate::tasks::record_task_repo(home, corr, &repo);
-                }
-                None => {
-                    let _ = crate::tasks::clear_task_repo(home, corr);
+            // Only an actual task ASSIGNMENT defines the task's repo: a query merely
+            // points at a task via correlation_id, and its recipient's binding says
+            // nothing about where that task works — never record or clear on query.
+            if kind_str == "task" {
+                let resolved = crate::binding::read(home, target)
+                    .filter(|b| b["branch"].as_str() == Some(branch))
+                    .and_then(|b| {
+                        b["source_repo"].as_str().and_then(|src| {
+                            crate::mcp::handlers::dispatch_hook::derive_repo_from_remote_pub(
+                                std::path::Path::new(src),
+                            )
+                        })
+                    });
+                match resolved {
+                    Some(repo) => {
+                        let _ = crate::tasks::record_task_repo(home, corr, &repo);
+                    }
+                    None => {
+                        let _ = crate::tasks::clear_task_repo(home, corr);
+                    }
                 }
             }
         }
