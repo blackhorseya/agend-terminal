@@ -180,3 +180,56 @@ fn merge_in_repo_a_does_not_close_repo_b_task() {
     assert!(bound(&home, B.0), "repo-b 的 binding 必須保留");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// ── PR #60 殘留（-936 / -937）──────────────────────────────────────────────
+
+/// -936：他 repo 同名 branch 的 task 已 done，不得被當成本 repo lease 可釋放的證據。
+/// bystander（repo-a）的 task 沒有 structured branch、未完成、worktree 有 WIP；
+/// repo-b 的 task 完成。對 repo-a 的 lease 跑 sweeper，gh 查過無 PR（QueriedNone）。
+#[test]
+fn other_repo_done_task_is_not_release_evidence_936() {
+    let home = tmp_home("xrepo-936-sweep");
+    let bystander_wt = lease_side(&home, A, None);
+    lease_side(&home, B, Some(BRANCH));
+    let wip = bystander_wt.join("wip.txt");
+    std::fs::write(&wip, "uncommitted").unwrap();
+    for side in [A, B] {
+        write_pr_slug(&home, side.1, BRANCH, MergeState::NotReady, 0, true);
+    }
+
+    task_done_via_handler(&home, B.2);
+    // 只為 repo-a 的 lease 排入 recompute（模擬任何會觸發 repo-a 掃描的事件）。
+    let binding_a = crate::binding::read(&home, A.0).expect("binding a");
+    enqueue_release_for_lease(&home, A.0, &binding_a, "task_done");
+    drain_queue(&home);
+
+    assert!(
+        bound(&home, A.0),
+        "repo-b 的 task done 不得讓 repo-a 的 lease 被 release"
+    );
+    assert!(wip.exists(), "repo-a 的未 commit 改動必須留在原地");
+    assert!(
+        !bound(&home, B.0),
+        "control: repo-b 自己的 lease 仍須照常 release"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// -936 直接驗證謂詞：他 repo 的 done task 不算證據；同 repo 的 done task 才算。
+#[test]
+fn all_branch_tasks_done_counts_only_this_repo_936() {
+    let home = tmp_home("xrepo-936-pred");
+    lease_side(&home, A, None); // repo-a：task 無 branch，不在 branch 比對內
+    lease_side(&home, B, Some(BRANCH));
+    task_done_via_handler(&home, B.2);
+
+    assert!(
+        !all_branch_tasks_done(&home, A.1, BRANCH),
+        "repo-a 沒有任何屬於自己的 done task，不得判定為完成"
+    );
+    assert!(
+        all_branch_tasks_done(&home, B.1, BRANCH),
+        "control: repo-b 自己的 task 已 done，須判定為完成"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
