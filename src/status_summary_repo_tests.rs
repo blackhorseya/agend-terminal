@@ -399,3 +399,84 @@ fn redispatch_with_unresolvable_repo_invalidates_stale_record_938() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// ── review r1：query 不得改寫 task 的 repo 記錄 ─────────────────────────────
+
+/// 走真實 SEND 入口（`handle_send`）送一則 query，correlation_id 指向既有 task。
+fn send_query_about(home: &Path, task_id: &str, target: &str) {
+    let mut fleet = crate::fleet::FleetConfig::default();
+    for name in [target, "asker"] {
+        fleet.instances.insert(
+            name.into(),
+            crate::fleet::InstanceConfig {
+                id: Some(crate::types::InstanceId::new().full()),
+                ..Default::default()
+            },
+        );
+    }
+    std::fs::write(
+        crate::fleet::fleet_yaml_path(home),
+        serde_yaml_ng::to_string(&fleet).unwrap(),
+    )
+    .unwrap();
+    crate::fleet::invalidate_cache();
+    let registry = Default::default();
+    let configs = Default::default();
+    let externals = Default::default();
+    let ctx = crate::api::handlers::HandlerCtx {
+        registry: &registry,
+        configs: &configs,
+        externals: &externals,
+        notifier: None,
+        home,
+        capability: crate::api::RestartCapability::Unsupported,
+        app_restart: None,
+        post_flush: crate::api::app_restart::PostFlushSlot::new(),
+        shutdown: None,
+    };
+    let params = serde_json::json!({
+        "from": "asker", "target": target, "kind": "query", "text": "question",
+        "correlation_id": task_id, "branch": BRANCH,
+    });
+    let result = crate::api::handlers::messaging::handle_send(&params, &ctx);
+    assert_eq!(
+        result["ok"],
+        serde_json::json!(true),
+        "real send failed: {result}"
+    );
+}
+
+/// (1) query 給沒有 binding 的收件人：不得把 task 已記錄的 repo 清掉。
+#[test]
+fn query_to_unbound_recipient_does_not_clear_task_repo_938() {
+    let home = tmp_home("r1-unbound");
+    seed_unbound_task(&home, "t-query", Some("owner/repo-b"));
+    send_query_about(&home, "t-query", "lead");
+    assert_eq!(
+        repo_of(&home, "t-query").as_deref(),
+        Some("owner/repo-b"),
+        "query 不是派工，不得動 task 的 repo 記錄"
+    );
+    auto_close_merged_tasks(&home, "owner/repo-a", BRANCH);
+    assert_eq!(
+        status_of(&home, "t-query"),
+        TaskStatus::Open,
+        "他 repo 的 merge 不得關閉 repo-b 的 task"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// (2) query 給綁在別的 repo 的收件人：不得把 task 的 repo 改寫成收件人的 repo。
+#[test]
+fn query_to_recipient_bound_elsewhere_does_not_rewrite_task_repo_938() {
+    let home = tmp_home("r1-rebound");
+    seed_unbound_task(&home, "t-query", Some("owner/repo-b"));
+    bind_in_repo(&home, "lead", "owner/repo-a");
+    send_query_about(&home, "t-query", "lead");
+    assert_eq!(
+        repo_of(&home, "t-query").as_deref(),
+        Some("owner/repo-b"),
+        "query 不得把 task 的 repo 改寫成收件人 binding 的 repo"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
