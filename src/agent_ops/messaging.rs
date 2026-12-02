@@ -776,6 +776,21 @@ pub(crate) fn track_dispatch(
             outbound_corr,
         ) {
             let _ = crate::tasks::link_branch_to_task(home, corr, branch);
+            // -938: also record WHICH repo the branch lives in, from the target's
+            // dispatch binding (same slug normalizer the merge path compares with).
+            // Unresolvable → nothing is written (stays "unknown", never "").
+            if let Some(repo) = crate::binding::read(home, target)
+                .filter(|b| b["branch"].as_str() == Some(branch))
+                .and_then(|b| {
+                    b["source_repo"].as_str().and_then(|src| {
+                        crate::mcp::handlers::dispatch_hook::derive_repo_from_remote_pub(
+                            std::path::Path::new(src),
+                        )
+                    })
+                })
+            {
+                let _ = crate::tasks::record_task_repo(home, corr, &repo);
+            }
         }
         if kind_str == "task" {
             let _ = crate::daemon::ci_handoff_track::resolve_delegated(

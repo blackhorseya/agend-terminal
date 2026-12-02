@@ -1605,6 +1605,51 @@ pub fn note_dispatch_settled(home: &Path, task_id: &str) {
     }
 }
 
+/// -938: metadata key under which dispatch records the canonical `owner/repo` slug
+/// a task works in. Tasks carry only a branch name, so once the owner's binding is
+/// gone nothing else says which repo a same-named branch belongs to. Absent on
+/// tasks created before this key existed — consumers MUST treat absence as
+/// "unknown" and keep their legacy behaviour.
+pub(crate) const TASK_REPO_METADATA_KEY: &str = "repo";
+
+/// -938: the repo recorded for `task`, if any (never an empty string).
+pub(crate) fn task_repo(task: &Task) -> Option<&str> {
+    task.metadata
+        .get(TASK_REPO_METADATA_KEY)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+/// -938: record the canonical `owner/repo` slug a dispatched task works in.
+/// Idempotent (same value → no event); an empty `repo` writes nothing — an
+/// unresolvable slug stays "unknown" rather than becoming an empty string.
+/// Returns `true` iff an event was appended.
+pub fn record_task_repo(home: &Path, task_id: &str, repo: &str) -> anyhow::Result<bool> {
+    if repo.is_empty() || !task_id.starts_with("t-") {
+        return Ok(false);
+    }
+    let routed = match load_routed(home, task_id) {
+        Ok(rt) => rt,
+        Err(TaskRouteError::NotFound) => return Ok(false),
+        Err(e) => {
+            tracing::warn!(task_id, route_err = %e, "task repo record skipped: task route unresolved");
+            return Ok(false);
+        }
+    };
+    if task_repo(&routed.task) == Some(repo) {
+        return Ok(false);
+    }
+    let emitter = crate::task_events::InstanceName::from("system:branch-link");
+    let event = crate::task_events::TaskEvent::MetadataSet {
+        task_id: crate::task_events::TaskId(task_id.to_string()),
+        by: emitter.clone(),
+        key: TASK_REPO_METADATA_KEY.to_string(),
+        value: serde_json::Value::String(repo.to_string()),
+    };
+    crate::task_events::append_at(routed.board.path(), &emitter, event)?;
+    Ok(true)
+}
+
 /// Find tasks whose dispatch a report settled but which nobody closed.
 ///
 /// Scoped to `Claimed`/`InProgress` rather than "any non-terminal" on purpose:

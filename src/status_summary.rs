@@ -260,6 +260,16 @@ pub fn auto_close_merged_tasks(home: &Path, repo: &str, branch: &str) {
     };
 
     for task in candidates {
+        // -938: dispatch recorded this task's repo — trust it even when the owner is
+        // already unbound. No record (legacy task) → fall through to the binding
+        // check and, failing that, close as before (#2037).
+        if let Some(task_repo) = crate::tasks::task_repo(task) {
+            if !repo.is_empty() && !task_repo.eq_ignore_ascii_case(repo) {
+                tracing::info!(task_id = %task.id, repo, task_repo, branch,
+                    "merged-branch auto-close skipped: task is recorded in another repo");
+                continue;
+            }
+        }
         if is_bound_to_other_repo(home, task, repo, branch) {
             tracing::info!(task_id = %task.id, repo, branch,
                 "merged-branch auto-close skipped: task is bound to the same branch in another repo");

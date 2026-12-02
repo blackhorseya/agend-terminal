@@ -111,3 +111,124 @@ fn unbound_task_without_recorded_repo_still_closes_legacy_938() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// ── 寫入點：dispatch 與 record_task_repo ─────────────────────────────────────
+
+fn repo_of(home: &Path, id: &str) -> Option<String> {
+    crate::tasks::list_all(home)
+        .into_iter()
+        .find(|t| t.id == id)
+        .and_then(|t| crate::tasks::task_repo(&t).map(String::from))
+}
+
+#[test]
+fn record_task_repo_is_idempotent_and_never_writes_empty_938() {
+    let home = tmp_home("record");
+    seed_unbound_task(&home, "t-rec", None);
+    assert_eq!(
+        repo_of(&home, "t-rec"),
+        None,
+        "precondition: 沒有 repo 記錄"
+    );
+
+    assert!(
+        !crate::tasks::record_task_repo(&home, "t-rec", "").unwrap(),
+        "解析不到 slug（空字串）不得寫入"
+    );
+    assert_eq!(repo_of(&home, "t-rec"), None);
+
+    assert!(crate::tasks::record_task_repo(&home, "t-rec", "owner/repo-a").unwrap());
+    assert_eq!(repo_of(&home, "t-rec").as_deref(), Some("owner/repo-a"));
+    assert!(
+        !crate::tasks::record_task_repo(&home, "t-rec", "owner/repo-a").unwrap(),
+        "同值重複記錄是 no-op"
+    );
+    assert!(
+        !crate::tasks::record_task_repo(&home, "t-missing", "owner/repo-a").unwrap(),
+        "不存在的 task 不寫入"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// 真實 dispatch 入口（`track_dispatch`，`handle_send` 呼叫的那支）：帶 `branch=` 的
+/// task dispatch 要把 target 的 binding repo 以 canonical slug 記進 task；
+/// 之後即使 owner unbound，他 repo 的 merge 也不會關掉它。
+#[test]
+fn dispatch_records_repo_slug_and_survives_owner_unbind_938() {
+    let home = tmp_home("dispatch");
+    let src = home.join("source-dev");
+    std::fs::create_dir_all(&src).unwrap();
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec![
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/owner/repo-a.git",
+        ],
+    ] {
+        std::process::Command::new("git")
+            .args(&args)
+            .current_dir(&src)
+            .env("AGEND_GIT_BYPASS", "1")
+            .output()
+            .unwrap();
+    }
+    let wt = home.join("wt-dev");
+    std::fs::create_dir_all(&wt).unwrap();
+    crate::binding::bind_full(&home, "dev", "t-disp", BRANCH, &wt, &src, false).unwrap();
+    // task 一開始沒有 branch（與生產上 `task create` 後再 dispatch 相同）。
+    seed_unbound_task_without_branch(&home, "t-disp", "dev");
+
+    let msg = crate::inbox::InboxMessage {
+        from: "lead".into(),
+        text: "do it".into(),
+        kind: Some("task".into()),
+        task_id: Some("t-disp".into()),
+        timestamp: "2026-12-02T00:00:00Z".into(),
+        ..Default::default()
+    };
+    let params = serde_json::json!({
+        "from": "lead", "target": "dev", "kind": "task",
+        "task_id": "t-disp", "branch": BRANCH,
+    });
+    crate::api::handlers::messaging::track_dispatch(&home, &params, "lead", "dev", &msg);
+
+    assert_eq!(
+        repo_of(&home, "t-disp").as_deref(),
+        Some("owner/repo-a"),
+        "dispatch 必須記錄 target binding 的 canonical repo slug"
+    );
+    // owner 之後 unbound：他 repo 的 merge 仍不得關掉這張單。
+    crate::binding::unbind(&home, "dev");
+    auto_close_merged_tasks(&home, "owner/repo-b", BRANCH);
+    assert_ne!(status_of(&home, "t-disp"), TaskStatus::Done);
+    auto_close_merged_tasks(&home, "owner/repo-a", BRANCH);
+    assert_eq!(status_of(&home, "t-disp"), TaskStatus::Done);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+fn seed_unbound_task_without_branch(home: &Path, id: &str, owner: &str) {
+    append(
+        home,
+        &InstanceName::from("test:lead"),
+        TaskEvent::Created {
+            task_id: TaskId(id.into()),
+            title: "t".into(),
+            description: "work".into(),
+            priority: "normal".into(),
+            owner: Some(InstanceName::from(owner)),
+            due_at: None,
+            depends_on: Vec::new(),
+            routed_to: None,
+            branch: None,
+            bind: None,
+            eta_secs: None,
+            tags: vec![],
+            parent_id: None,
+            governing_decision_id: None,
+            review_class: None,
+        },
+    )
+    .unwrap();
+}
