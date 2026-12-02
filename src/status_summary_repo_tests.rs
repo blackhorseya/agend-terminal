@@ -328,3 +328,74 @@ fn unknown_merge_repo_without_ambiguity_still_closes_939() {
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&home2);
 }
+
+/// -938（review P2）：重新 dispatch 到解析不到 repo 的 source 時，舊的 repo 記錄不得
+/// 當成新鮮證據；應失效回到「未知」，owner unbound 後同名 branch 的 merge 照關。
+#[test]
+fn redispatch_with_unresolvable_repo_invalidates_stale_record_938() {
+    let home = tmp_home("redispatch");
+    let src_a = home.join("source-a");
+    std::fs::create_dir_all(&src_a).unwrap();
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec![
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/owner/repo-a.git",
+        ],
+    ] {
+        std::process::Command::new("git")
+            .args(&args)
+            .current_dir(&src_a)
+            .env("AGEND_GIT_BYPASS", "1")
+            .output()
+            .unwrap();
+    }
+    let src_b = home.join("source-b"); // 沒有 origin → 解析不到 slug
+    std::fs::create_dir_all(&src_b).unwrap();
+    std::process::Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .current_dir(&src_b)
+        .env("AGEND_GIT_BYPASS", "1")
+        .output()
+        .unwrap();
+    let wt = home.join("wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    seed_unbound_task_without_branch(&home, "t-re", "dev");
+    let msg = crate::inbox::InboxMessage {
+        from: "lead".into(),
+        text: "do it".into(),
+        kind: Some("task".into()),
+        task_id: Some("t-re".into()),
+        timestamp: "2026-12-02T00:00:00Z".into(),
+        ..Default::default()
+    };
+    let params = serde_json::json!({
+        "from": "lead", "target": "dev", "kind": "task",
+        "task_id": "t-re", "branch": BRANCH,
+    });
+
+    crate::binding::bind_full(&home, "dev", "t-re", BRANCH, &wt, &src_a, false).unwrap();
+    crate::api::handlers::messaging::track_dispatch(&home, &params, "lead", "dev", &msg);
+    assert_eq!(repo_of(&home, "t-re").as_deref(), Some("owner/repo-a"));
+
+    // 同 task / branch / owner 重新 dispatch 到另一個 source（origin 暫時不存在）。
+    crate::binding::unbind(&home, "dev");
+    crate::binding::bind_full(&home, "dev", "t-re", BRANCH, &wt, &src_b, false).unwrap();
+    crate::api::handlers::messaging::track_dispatch(&home, &params, "lead", "dev", &msg);
+    assert_eq!(
+        repo_of(&home, "t-re"),
+        None,
+        "新 dispatch 的 repo 解析不到：舊 repo 記錄必須失效，不能當新鮮證據"
+    );
+
+    crate::binding::unbind(&home, "dev");
+    auto_close_merged_tasks(&home, "owner/repo-b", BRANCH);
+    assert_eq!(
+        status_of(&home, "t-re"),
+        TaskStatus::Done,
+        "repo 未知 → 依計畫 A 照關"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
