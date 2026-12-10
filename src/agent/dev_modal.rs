@@ -79,6 +79,46 @@ pub(crate) const MODAL_STATIC_LINES: &[&str] = &[
     "Enter to confirm",
 ];
 
+/// [`MODAL_STATIC_LINES`] as Claude Code 2.1.341 renders them: identical
+/// except the footer, which that version lowercases to
+/// `enter to confirm · esc to cancel`.
+///
+/// Only the footer is enumerated. The six lines above it stay case-exact, so
+/// the second variant widens nothing but the one literal that changed.
+pub(crate) const MODAL_STATIC_LINES_LOWERCASE_FOOTER: &[&str] = &[
+    "WARNING: Loading development channels",
+    "is for local channel development",
+    "Do not use this option to run channels",
+    "Please use --channels to run a list of approved channels",
+    "Channels:",
+    "I am using this for local development",
+    "enter to confirm",
+];
+
+/// One known rendering of the modal footer, tied to the static-line set that
+/// ends with its first half.
+///
+/// The variant matched by the static lines also decides which remainder and
+/// which option tail are accepted after it, so a frame cannot mix the casing
+/// of two CLI versions (`Enter to confirm` followed by `· esc to cancel`).
+pub(crate) struct ModalFooter {
+    static_lines: &'static [&'static str],
+    /// The footer text after the last static line (`Esc to cancel`).
+    remainder: &'static str,
+    /// The option list plus whole footer, whitespace-collapsed.
+    anchor_tail: &'static str,
+}
+
+/// Footers in the order they are tried. Pre-2.1.341 capitalised form first.
+const MODAL_FOOTERS: &[ModalFooter] = &[
+    ModalFooter {
+        static_lines: MODAL_STATIC_LINES,
+        remainder: "Esc to cancel",
+        anchor_tail:
+            "❯ 1. I am using this for local development 2. Exit Enter to confirm · Esc to cancel",
+    },
+];
+
 /// The subset the relaxed retry anchors on: everything ABOVE the interactive
 /// option list.
 ///
@@ -361,12 +401,18 @@ pub(crate) struct LogicalMs(pub u64);
 /// is a byte comparison rather than a re-match. `None` when the frame does not
 /// carry the whole modal — a bare marker line is not a modal.
 pub(crate) fn complete_modal_digest(screen: &str) -> Option<u64> {
-    digest_of_lines(screen, MODAL_STATIC_LINES)
+    complete_modal_digest_and_end(screen).map(|(digest, _, _)| digest)
 }
 
-pub(crate) fn complete_modal_digest_and_end(screen: &str) -> Option<(u64, usize)> {
-    let (digest, _, end) = digest_and_end_of_lines(screen, MODAL_STATIC_LINES)?;
-    Some((digest, end))
+/// As [`complete_modal_digest`], plus the byte offset just past the matched
+/// static lines and the footer variant that matched.
+pub(crate) fn complete_modal_digest_and_end(
+    screen: &str,
+) -> Option<(u64, usize, &'static ModalFooter)> {
+    MODAL_FOOTERS.iter().find_map(|footer| {
+        let (digest, _, end) = digest_and_end_of_lines(screen, footer.static_lines)?;
+        Some((digest, end, footer))
+    })
 }
 
 /// The relaxed fingerprint: [`MODAL_ANCHOR_LINES`] present, in order.
@@ -381,12 +427,9 @@ pub(crate) fn anchored_modal_digest(screen: &str) -> Option<u64> {
         .then_some(digest)
 }
 
-fn digest_of_lines(screen: &str, lines: &[&str]) -> Option<u64> {
-    digest_and_end_of_lines(screen, lines).map(|(digest, _, _)| digest)
-}
-
-/// As [`digest_of_lines`], but also reports the byte offset just past the last
-/// matched literal, so a caller can ask what is BELOW the match.
+/// Digest of the region spanning `lines` matched in order, plus the byte
+/// offsets of the first match and just past the last matched literal, so a
+/// caller can ask what is BELOW the match.
 fn digest_and_end_of_lines(screen: &str, lines: &[&str]) -> Option<(u64, usize, usize)> {
     let mut cursor = 0usize;
     let mut start = None;
@@ -425,22 +468,27 @@ fn anchor_reaches_bottom(screen: &str, end: usize) -> bool {
         return true;
     };
     let options = options.split_whitespace().collect::<Vec<_>>().join(" ");
-    let expected =
-        "❯ 1. I am using this for local development 2. Exit Enter to confirm · Esc to cancel";
-    expected.starts_with(&options)
+    MODAL_FOOTERS
+        .iter()
+        .any(|footer| footer.anchor_tail.starts_with(&options))
 }
 
 /// Complete modal must reach the bottom of the visible screen text.
-/// The static lines end with "Enter to confirm". After it, only the remainder
-/// of the footer ("· Esc to cancel") and trailing blank lines are permitted.
+/// The static lines end with the footer's first half ("Enter to confirm", or
+/// "enter to confirm" from 2.1.341). After it, only the remainder of the same
+/// footer variant ("· Esc to cancel" / "· esc to cancel") and trailing blank
+/// lines are permitted.
 /// Any trailing non-blank line indicates that this modal text is embedded in
 /// scrollback/replay transcript or preceded an active competitor prompt.
-fn complete_modal_reaches_bottom(screen: &str, end: usize) -> bool {
+fn complete_modal_reaches_bottom(screen: &str, end: usize, footer: &ModalFooter) -> bool {
     let tail = &screen[end..];
     let mut lines = tail.lines();
     if let Some(first_line) = lines.next() {
         let trimmed = first_line.trim();
-        if !trimmed.is_empty() && trimmed != "· Esc to cancel" && trimmed != "Esc to cancel" {
+        if !trimmed.is_empty()
+            && trimmed != footer.remainder
+            && trimmed.strip_prefix("· ") != Some(footer.remainder)
+        {
             return false;
         }
     }
@@ -889,14 +937,15 @@ impl DevModalGate {
             return self.refuse(Refused::WindowExpired);
         }
         let (digest, relaxed) = match complete_modal_digest_and_end(screen) {
-            Some((digest, end)) => {
+            Some((digest, end, footer)) => {
                 // t-20260912171012286674-51827-9 / PR #3616 F1: under the settled scope
                 // a live competitor beside the modal text, or trailing content indicating
                 // that the modal is in scrollback/replay transcript and not holding the
                 // bottom active prompt, vetoes the complete path too. A CR here would land
                 // on an unclassified operator/live prompt, not on the modal (#3561 R1).
                 if self.settled
-                    && (self.other_prompt_on_screen || !complete_modal_reaches_bottom(screen, end))
+                    && (self.other_prompt_on_screen
+                        || !complete_modal_reaches_bottom(screen, end, footer))
                 {
                     self.candidate = None;
                     return self.refuse(Refused::SettledCompetitor);
@@ -1323,5 +1372,245 @@ mod resilience_3547_tests {
             summary.contains("NoCompleteModal:2"),
             "the distribution must survive the last refuse: {summary}"
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod lowercase_footer_2_1_341_tests {
+    use super::*;
+
+    const FRAME_2_1_341: &str =
+        include_str!("../../tests/fixtures/devchannel-3314/live_modal_2_1_341.txt");
+
+    /// Every live-modal capture in the corpus, oldest CLI first.
+    const LIVE_FRAMES: &[(&str, &str)] = &[
+        (
+            "2.1.237",
+            include_str!("../../tests/fixtures/devchannel-3314/live_modal.txt"),
+        ),
+        (
+            "2.1.240 wrapped",
+            include_str!("../../tests/fixtures/devchannel-3314/live_modal_2_1_240_wrapped.txt"),
+        ),
+        (
+            "2.1.241",
+            include_str!("../../tests/fixtures/devchannel-3314/live_modal_2_1_241.txt"),
+        ),
+        (
+            "2.1.269",
+            include_str!("../../tests/fixtures/devchannel-3314/live_modal_2_1_269.txt"),
+        ),
+        ("2.1.341", FRAME_2_1_341),
+    ];
+
+    /// The 2.1.341 frame with its footer line cut: what a pane one row too
+    /// short renders.
+    fn frame_2_1_341_missing_footer() -> String {
+        let mut lines: Vec<&str> = FRAME_2_1_341.lines().collect();
+        while let Some(last) = lines.pop() {
+            if last.contains("enter to confirm") {
+                break;
+            }
+        }
+        lines.join("\n")
+    }
+
+    /// `frame` without the line carrying `needle`. Works per line so the
+    /// fixture's line endings (LF, or CRLF on a Windows checkout) don't matter.
+    fn without_line_containing(frame: &str, needle: &str) -> String {
+        let kept: Vec<&str> = frame
+            .lines()
+            .filter(|line| !line.contains(needle))
+            .collect();
+        assert_eq!(
+            kept.len() + 1,
+            frame.lines().count(),
+            "{needle:?} must be one line"
+        );
+        kept.join("\n")
+    }
+
+    /// `frame` with every line ending set to `eol`, whatever the checkout
+    /// produced. The result is asserted to really carry `eol`.
+    fn with_line_endings(frame: &str, eol: &str) -> String {
+        let normalized = frame.replace("\r\n", "\n");
+        let converted = normalized.replace('\n', eol);
+        assert!(converted.contains(eol));
+        assert_eq!(converted.contains("\r\n"), eol == "\r\n");
+        converted
+    }
+
+    /// `frame` with the single occurrence of `from` replaced; panics when the
+    /// replacement would be a no-op.
+    fn replace_once(frame: &str, from: &str, to: &str) -> String {
+        assert_eq!(frame.matches(from).count(), 1, "{from:?} must occur once");
+        frame.replace(from, to)
+    }
+
+    #[test]
+    fn the_2_1_341_fixture_carries_the_lowercase_footer() {
+        assert!(FRAME_2_1_341.contains("enter to confirm · esc to cancel"));
+        assert!(!FRAME_2_1_341.contains("Enter to confirm"));
+    }
+
+    /// Only the footer differs between the two static-line sets; the other six
+    /// lines must stay case-exact and identical.
+    #[test]
+    fn the_lowercase_set_differs_from_the_original_only_in_the_footer() {
+        let (original_footer, original_rest) = MODAL_STATIC_LINES.split_last().unwrap();
+        let (lowercase_footer, lowercase_rest) =
+            MODAL_STATIC_LINES_LOWERCASE_FOOTER.split_last().unwrap();
+        assert_eq!(original_rest, lowercase_rest);
+        assert_eq!(*original_footer, "Enter to confirm");
+        assert_eq!(*lowercase_footer, "enter to confirm");
+    }
+
+    /// Every captured live modal, the 2.1.341 lowercase footer included, is a
+    /// complete modal that holds the bottom of the screen.
+    #[test]
+    fn every_live_capture_is_a_complete_modal_reaching_the_bottom() {
+        for (version, frame) in LIVE_FRAMES {
+            let (_, end, footer) = complete_modal_digest_and_end(frame)
+                .unwrap_or_else(|| panic!("{version}: complete_modal_digest must match"));
+            assert!(
+                complete_modal_reaches_bottom(frame, end, footer),
+                "{version}: the footer remainder must be accepted as the bottom of the modal"
+            );
+        }
+    }
+
+    /// The production shape of the 2.1.341 defect: settled scope, prompt
+    /// blocked, complete modal on screen. It used to refuse `NoCompleteModal`
+    /// on every frame and never send the CR.
+    #[test]
+    fn a_settled_2_1_341_modal_is_scheduled_then_enqueued() {
+        let mut gate = DevModalGate::new(true);
+        gate.set_prompt_blocked(true);
+        gate.set_settled(true);
+        assert_eq!(
+            gate.observe(FRAME_2_1_341, LogicalMs(0)),
+            GateOutcome::Schedule
+        );
+        assert_eq!(
+            gate.observe(FRAME_2_1_341, LogicalMs(MIN_STABLE_MS)),
+            GateOutcome::Enqueue
+        );
+    }
+
+    /// The other six static lines keep their case-exact match: a lowercase
+    /// `warning:` headline is not the modal.
+    #[test]
+    fn lowercasing_a_non_footer_static_line_is_still_not_a_modal() {
+        let screen = FRAME_2_1_341.replace(
+            "WARNING: Loading development channels",
+            "warning: loading development channels",
+        );
+        assert!(complete_modal_digest(&screen).is_none());
+        assert!(anchored_modal_digest(&screen).is_none());
+    }
+
+    /// The footer remainder must come from the same variant as the static
+    /// line it follows; a frame mixing two casings is not a known footer.
+    #[test]
+    fn a_mixed_case_footer_does_not_reach_the_bottom_when_settled() {
+        for screen in [
+            FRAME_2_1_341.replace("· esc to cancel", "· Esc to cancel"),
+            FRAME_2_1_341.replace(
+                "· esc to cancel",
+                "· esc to cancel — Custom operator question? [y/N]: ",
+            ),
+        ] {
+            let (_, end, footer) = complete_modal_digest_and_end(&screen).unwrap();
+            assert!(
+                !complete_modal_reaches_bottom(&screen, end, footer),
+                "{screen:?}"
+            );
+            let mut gate = DevModalGate::new(true);
+            gate.set_prompt_blocked(true);
+            gate.set_settled(true);
+            assert_eq!(
+                gate.observe(&screen, LogicalMs(0)),
+                GateOutcome::Refuse(Refused::SettledCompetitor),
+                "{screen:?}"
+            );
+        }
+    }
+
+    /// The relaxed anchored path accepts the 2.1.341 option tail, whole or
+    /// cut off by pane height, but not a tail mixing the two casings.
+    #[test]
+    fn the_anchored_path_accepts_the_lowercase_tail() {
+        assert!(anchored_modal_digest(FRAME_2_1_341).is_some());
+        let short = frame_2_1_341_missing_footer();
+        assert!(complete_modal_digest(&short).is_none());
+        assert!(anchored_modal_digest(&short).is_some());
+        let mixed = FRAME_2_1_341.replace("enter to confirm", "Enter to confirm");
+        assert!(anchored_modal_digest(&mixed).is_none());
+    }
+
+    /// The frame shapes the relaxed path exists for, in both footer casings:
+    /// the footer row cut off by pane height, and the footer row only partly
+    /// painted. Neither is a complete modal; on a prompt-blocked pane both
+    /// escalate to the anchored candidate after K frames and are answered.
+    #[test]
+    fn relaxed_path_answers_incomplete_frames_in_both_casings() {
+        const FRAME_2_1_241: &str =
+            include_str!("../../tests/fixtures/devchannel-3314/live_modal_2_1_241.txt");
+        let mut cases = Vec::new();
+        // A Windows checkout may turn the fixtures into CRLF; run every
+        // shape under both line endings so neither depends on LF.
+        for (eol, eol_name) in [("\n", "LF"), ("\r\n", "CRLF")] {
+            let frame_241 = with_line_endings(FRAME_2_1_241, eol);
+            let frame_341 = with_line_endings(FRAME_2_1_341, eol);
+            cases.push((
+                format!("2.1.241 footer cut, {eol_name}"),
+                without_line_containing(&frame_241, "Enter to confirm · Esc to cancel"),
+            ));
+            cases.push((
+                format!("2.1.341 footer cut, {eol_name}"),
+                without_line_containing(&frame_341, "enter to confirm · esc to cancel"),
+            ));
+            cases.push((
+                format!("2.1.241 footer half-painted, {eol_name}"),
+                replace_once(
+                    &frame_241,
+                    "Enter to confirm · Esc to cancel",
+                    "Enter to con",
+                ),
+            ));
+            cases.push((
+                format!("2.1.341 footer half-painted, {eol_name}"),
+                replace_once(
+                    &frame_341,
+                    "enter to confirm · esc to cancel",
+                    "enter to con",
+                ),
+            ));
+        }
+        for (name, screen) in cases {
+            assert!(complete_modal_digest(&screen).is_none(), "{name}");
+            assert!(anchored_modal_digest(&screen).is_some(), "{name}");
+            let mut gate = DevModalGate::new(true);
+            gate.set_prompt_blocked(true);
+            for frame in 0..(RELAXED_AFTER_INCOMPLETE_FRAMES - 1) {
+                assert_eq!(
+                    gate.observe(&screen, LogicalMs(frame.into())),
+                    GateOutcome::Refuse(Refused::NoCompleteModal),
+                    "{name}: frame {frame}"
+                );
+            }
+            let crossing = u64::from(RELAXED_AFTER_INCOMPLETE_FRAMES - 1);
+            assert_eq!(
+                gate.observe(&screen, LogicalMs(crossing)),
+                GateOutcome::Schedule,
+                "{name}"
+            );
+            assert_eq!(
+                gate.observe(&screen, LogicalMs(crossing + MIN_STABLE_MS)),
+                GateOutcome::Enqueue,
+                "{name}"
+            );
+        }
     }
 }

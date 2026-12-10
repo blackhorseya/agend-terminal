@@ -17,7 +17,7 @@
 
 captured_from_cli_version: "2.1.237"
 recorded_on: "2026-08-20"
-validated_against_cli_versions: ["2.1.238", "2.1.240", "2.1.241", "2.1.269"]
+validated_against_cli_versions: ["2.1.238", "2.1.240", "2.1.241", "2.1.269", "2.1.341"]
 validation_method: >
   Every static line the recognizer depends on was confirmed byte-present in the
   2.1.238 and 2.1.240 binaries. The 2.1.240 binary SHA-256 was
@@ -38,6 +38,13 @@ validation_method: >
   space characters, but the repo VTerm normalizes both to the same grid text:
   the rendered .txt is byte-identical to the 2.1.241 fixture apart from the
   top rule length (229 vs 120 columns).
+  The 2.1.341 frame (live_modal_2_1_341.txt) is the `pane_snapshot` of a
+  live daemon-managed `modal-probe` instance on 2026-12-10 (daemon build
+  ef30e16c), with the snapshot's leading comment line dropped. 2.1.341
+  lowercases the footer to `enter to confirm · esc to cancel`; every other
+  line is byte-identical to the 2.1.241 fixture. The recognizer accepts the
+  lowercase footer as a second enumerated variant; the other six static lines
+  stay case-exact.
 
 fixtures:
   - file: live_modal.txt
@@ -61,6 +68,11 @@ fixtures:
     full_static_fingerprint: true
     capture_sha256: f8040705303e7ffe40bb806e68d45ff6500e6a9b7fcde2e6b684993db1a16774
     note: byte-slice harness input for the tail-repaint worker-cancellation RED (t-20260913052851207170-74631-0); not a text rendering
+  - file: live_modal_2_1_341.txt
+    scenario: Claude 2.1.341 daemon-managed spawn, modal LIVE with the lowercase footer, never auto-dismissed before this fix
+    full_static_fingerprint: true
+    capture_sha256: f9890c49bf1f4c50eca79e2c960bc08bdd57d9ddb82b6193127e4a62ac55f639
+    note: sha256 is of the fixture file itself; source is a pane_snapshot text rendering, no raw PTY bytes were kept
   - file: replay.txt
     scenario: --continue restart; the modal was already answered, the marker is present only as REPLAYED transcript
     full_static_fingerprint: true
