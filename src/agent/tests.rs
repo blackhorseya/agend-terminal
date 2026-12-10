@@ -4265,6 +4265,24 @@ fn pty_read_loop_answers_one_static_dev_modal_frame_3333() {
     );
 }
 
+/// Claude Code 2.1.341 renders the footer lowercase; the production PTY entry
+/// point must still answer the static modal frame with one CR.
+#[test]
+fn pty_read_loop_answers_lowercase_footer_dev_modal_341() {
+    let _guard = R8_DISMISS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let modal = include_bytes!("../../tests/fixtures/devchannel-3314/live_modal_2_1_341.txt");
+
+    let written = run_dev_modal_pty_read_loop_3333(vec![(modal, std::time::Duration::ZERO)]);
+
+    assert_eq!(
+        written.lock().as_slice(),
+        b"\r",
+        "the 2.1.341 lowercase-footer modal must be answered through the production PTY entry point"
+    );
+}
+
 #[test]
 fn pty_read_loop_rearms_after_repaint_preserves_dev_modal() {
     let _guard = R8_DISMISS_TEST_LOCK
@@ -6994,6 +7012,43 @@ fn pty_read_loop_dev_modal_dismissed_even_if_in_cooldown_after_idle_3616() {
         written.lock().as_slice(),
         b"\r\r",
         "PR #3616 F2: dev modal arriving in cooldown past idle must retry upon cooldown expiry even without subsequent PTY output"
+    );
+}
+
+/// The 2.1.341 production sequence from the modal-probe daemon log: the trust
+/// prompt is dismissed first, the pane visits Idle, then the dev-channel modal
+/// paints with the lowercase footer inside the dismiss cooldown. Same shape as
+/// the #3616 F2 test above, with the 2.1.341 capture.
+#[test]
+fn pty_read_loop_lowercase_footer_modal_after_trust_and_idle_341() {
+    let _guard = R8_DISMISS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let trust = b"\x1b[2J\x1b[H Accessing workspace:\r\n\r\n /private/tmp/claude-test\r\n\r\n Quick safety check: Is this a project you created or one you trust?\r\n\r\n \xe2\x9d\xaf 1. Yes, I trust this folder\r\n   2. No, exit\r\n Enter to confirm \xc2\xb7 Esc to cancel\r\n";
+    let idle = b"\x1b[2J\x1b[H bypass permissions on\r\n \xe2\x9d\xaf ";
+    let modal = include_bytes!("../../tests/fixtures/devchannel-3314/live_modal_2_1_341.txt");
+
+    dismiss::set_dismiss_cooldown_for_test(Some(std::time::Duration::from_millis(3_000)));
+    struct ResetCooldown;
+    impl Drop for ResetCooldown {
+        fn drop(&mut self) {
+            dismiss::set_dismiss_cooldown_for_test(None);
+        }
+    }
+    let _reset = ResetCooldown;
+
+    let written = run_dev_modal_pty_read_loop_3333(vec![
+        (trust, std::time::Duration::ZERO),
+        (idle, std::time::Duration::from_millis(2_500)),
+        (modal, std::time::Duration::from_millis(350)),
+        (b"", std::time::Duration::from_millis(1_000)),
+    ]);
+
+    assert_eq!(
+        written.lock().as_slice(),
+        b"\r\r",
+        "trust CR, then one CR for the 2.1.341 lowercase-footer modal"
     );
 }
 

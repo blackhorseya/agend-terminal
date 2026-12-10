@@ -678,6 +678,31 @@ fn claude_tooluse_record_glyph_completion_does_not_fire_per_1005() {
     );
 }
 
+/// Claude Code 2.1.341 lowercases the confirm footer. Both renderings of the
+/// footer, and both captured dev-channel modals, must classify as
+/// PermissionPrompt so the pane reads as blocked on a prompt.
+#[test]
+fn claude_confirm_footer_matches_in_both_cases_341() {
+    let patterns = StatePatterns::for_backend(&Backend::ClaudeCode);
+    for screen in [
+        "  Enter to confirm · Esc to cancel",
+        "  enter to confirm · esc to cancel",
+        include_str!("../../tests/fixtures/devchannel-3314/live_modal_2_1_241.txt"),
+        include_str!("../../tests/fixtures/devchannel-3314/live_modal_2_1_341.txt"),
+    ] {
+        assert_eq!(
+            patterns.detect(screen),
+            Some(AgentState::PermissionPrompt),
+            "{screen:?}"
+        );
+    }
+    // Only the footer gained a lowercase alternative.
+    assert_ne!(
+        patterns.detect("esc to cancel · tab to amend"),
+        Some(AgentState::PermissionPrompt)
+    );
+}
+
 #[test]
 fn claude_permission_prompt_dialog_match() {
     // Claude 2.1.98 permission dialog — distinctive footer + body.

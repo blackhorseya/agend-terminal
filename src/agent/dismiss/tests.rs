@@ -2612,6 +2612,54 @@ fn live_dev_modal_after_transient_idle_is_still_answered_269() {
     assert_eq!(*bytes.lock(), b"\r", "the answer must be a single CR");
 }
 
+/// Claude Code 2.1.341 lowercased the modal footer to
+/// `enter to confirm · esc to cancel`. The daemon matched only the capitalised
+/// footer, so every frame refused `NoCompleteModal` and the spawned instance
+/// stayed on the modal. Same settled-scope shape as the 2.1.269 test above.
+#[test]
+fn live_dev_modal_with_lowercase_footer_is_answered_341() {
+    let _inline = InlineWrite::arm();
+    let screen = include_str!("../../../tests/fixtures/devchannel-3314/live_modal_2_1_341.txt");
+    assert!(
+        crate::agent::dev_modal::complete_modal_digest(screen).is_some(),
+        "the 2.1.341 capture must carry the complete modal"
+    );
+    let patterns = claude_prepared_patterns_3314();
+    let (writer, bytes) = recording_writer_3314();
+    let mut gate = DevModalGate::new(true);
+    gate.set_prompt_blocked(true);
+    let mut spent = false;
+    let scope = dismiss_scan_scope(false, true);
+    assert_eq!(scope, DismissScanScope::RearmSettled);
+    gate.set_settled(scope == DismissScanScope::RearmSettled);
+    let first = try_prepared_dismiss_dialog_once_per_spawn(
+        "dev-modal-341-settled",
+        screen,
+        &writer,
+        &patterns,
+        scope,
+        &mut gate,
+        LogicalMs(0),
+        &mut spent,
+    );
+    assert!(!first, "the first sighting must only schedule, never write");
+    let fired = try_prepared_dismiss_dialog_once_per_spawn(
+        "dev-modal-341-settled",
+        screen,
+        &writer,
+        &patterns,
+        scope,
+        &mut gate,
+        LogicalMs(crate::agent::dev_modal::MIN_STABLE_MS),
+        &mut spent,
+    );
+    assert!(
+        fired,
+        "a complete 2.1.341 modal with the lowercase footer must be answered"
+    );
+    assert_eq!(*bytes.lock(), b"\r", "the answer must be a single CR");
+}
+
 /// t-20260912171012286674-51827-9 reverse: under the settled scope a COMPLETE
 /// modal beside a LIVE competing prompt must NOT be answered — the CR would
 /// land on the competitor (#3561 R1 footgun, extended to the complete path).
