@@ -661,7 +661,9 @@ fn claudecode_profile() -> BackendProfile {
             ),
             (
                 AgentState::PermissionPrompt,
-                r"Esc to cancel · Tab to amend|allow all edits during this session|Enter to confirm · Esc to cancel",
+                // Claude Code 2.1.341 lowercases the confirm footer; both
+                // renderings are enumerated, the rest stays case-exact.
+                r"Esc to cancel · Tab to amend|allow all edits during this session|Enter to confirm · Esc to cancel|enter to confirm · esc to cancel",
             ),
             (
                 AgentState::GitConflict,

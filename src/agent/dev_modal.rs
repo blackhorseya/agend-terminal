@@ -117,6 +117,12 @@ const MODAL_FOOTERS: &[ModalFooter] = &[
         anchor_tail:
             "❯ 1. I am using this for local development 2. Exit Enter to confirm · Esc to cancel",
     },
+    ModalFooter {
+        static_lines: MODAL_STATIC_LINES_LOWERCASE_FOOTER,
+        remainder: "esc to cancel",
+        anchor_tail:
+            "❯ 1. I am using this for local development 2. Exit enter to confirm · esc to cancel",
+    },
 ];
 
 /// The subset the relaxed retry anchors on: everything ABOVE the interactive
