@@ -25,6 +25,7 @@ pub(super) fn try_reuse_bound_worktree(
     auto_created_branch: bool,
     fetch_attempted: bool,
     expected_head: Option<&str>,
+    branch_sync: &mut crate::mcp::handlers::dispatch_hook::BranchSync,
 ) -> Value {
     let wt_str = wt.display().to_string();
     tracing::info!(
@@ -182,6 +183,9 @@ pub(super) fn try_reuse_bound_worktree(
                 "branch": branch,
             });
         }
+        // The tree now sits at the advanced tip; a later failure must not move the
+        // ref back under it.
+        branch_sync.keep_advance();
     }
     if let Err(e) = crate::worktree::init_submodules_strict(&wt) {
         return json!({

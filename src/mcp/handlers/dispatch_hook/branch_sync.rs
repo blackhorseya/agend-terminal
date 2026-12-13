@@ -61,11 +61,17 @@ pub(crate) struct BranchSync {
 }
 
 impl BranchSync {
-    /// The bind succeeded: keep the advance.
-    pub(crate) fn commit(mut self) -> Option<BranchRelation> {
+    /// The advance is now baked into a live worktree (its files were reset to the
+    /// new tip), so undoing the ref would leave that tree with phantom changes.
+    pub(crate) fn keep_advance(&mut self) {
         if let Some(guard) = self.guard.as_mut() {
             guard.armed = false;
         }
+    }
+
+    /// The bind succeeded: keep the advance.
+    pub(crate) fn commit(mut self) -> Option<BranchRelation> {
+        self.keep_advance();
         self.relation.take()
     }
 

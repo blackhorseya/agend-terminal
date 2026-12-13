@@ -407,6 +407,7 @@ pub(crate) fn dispatch_auto_bind_lease_with_source_and_chain(
     let reused = reuse_live_worktree.is_some(); // #2158: skip #869 ref-advance + gate rollback
                                                 // Restores an advanced branch ref on every early return below.
     let mut branch_sync = BranchSync::default();
+    let branch_existed = exact_head::branch_tip(&source_repo, branch).is_some();
     // #3546 R1 blocker 1: take the PROVISIONED view, not the back-compat tuple.
     // This is the path every `send kind=task` with a branch travels, and it hits
     // the same state-3 fail-open as `repo checkout` — an offline agent still gets
@@ -442,8 +443,9 @@ pub(crate) fn dispatch_auto_bind_lease_with_source_and_chain(
         )
     };
 
-    // CAS value for deleting a branch this dispatch created, should verify fail.
-    let created_tip = auto_created_branch
+    // CAS value for deleting a local ref this dispatch brought into being (new,
+    // or materialized from `origin/<branch>`), should exact-head verification fail.
+    let created_tip = (!reused && !branch_existed && expected_head.is_some())
         .then(|| exact_head::branch_tip(&source_repo, branch))
         .flatten();
 
@@ -1018,7 +1020,7 @@ pub(crate) fn resolve_review_assignment_repo(
 #[allow(clippy::unwrap_used)]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::expect_used)]
 mod branch_sync_tests;
 

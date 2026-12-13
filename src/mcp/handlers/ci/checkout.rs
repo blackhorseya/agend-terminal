@@ -91,45 +91,6 @@ fn handle_checkout_repo_inner(home: &Path, args: &Value, instance_name: &str) ->
     let mut fetch_attempted = false;
     // #3546: false ⟺ this checkout made no claim about any base.
     let mut base_from_stale_view = false;
-    // Restores an advanced branch ref unless a success path settles it.
-    let mut branch_sync = crate::mcp::handlers::dispatch_hook::BranchSync::default();
-    if bind {
-        let src = Path::new(&source_path);
-        // #2703: omitted `from_ref` follows the repo default (`origin/<default_branch>`).
-        // #3023: resolve that fallback only when `expected_ref` is absent — else it is discarded.
-        let creation_ref = expected_ref.unwrap_or_else(|| {
-            args["from_ref"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("origin/{}", crate::git_helpers::default_branch(src)))
-        });
-        match crate::mcp::handlers::dispatch_hook::ensure_branch_exists_provisioned(
-            home,
-            src,
-            branch,
-            &creation_ref,
-            instance_name,
-        ) {
-            Ok(provision) => {
-                let created = provision.created;
-                auto_created_branch = created;
-                fetch_attempted = provision.fetch_attempted;
-                // #3546: the caller must learn this HERE — by the time it shows
-                // up in binding_state the tree is already in someone's hands.
-                base_from_stale_view = provision.base_from_stale_view;
-                branch_sync = provision.sync;
-                if checkout_purpose == Some(CheckoutPurpose::DisposableReview) && !created {
-                    return json!({
-                        "error": format!("disposable review branch '{branch}' was not created by this checkout"),
-                        "code": "disposable_review_requires_new_branch",
-                        "auto_created_branch": false,
-                        "branch": branch,
-                    });
-                }
-            }
-            Err(err) => return super::checkout_helpers::provision_error_response(err),
-        }
-    }
     // #1494: idempotent bind. If THIS agent already holds a binding on the SAME
     // branch with a live worktree (provisioned by the dispatch pre-build hook or a
     // prior `repo checkout`), the `git worktree add` below would fail "is already
@@ -160,6 +121,10 @@ fn handle_checkout_repo_inner(home: &Path, args: &Value, instance_name: &str) ->
     } else {
         None
     };
+    // Declared AFTER `_lease_lock` on purpose: dropped first, so an advanced branch
+    // ref is restored while this agent still holds the lease. The ref is only
+    // written once the cross-agent scan below has passed.
+    let mut branch_sync = crate::mcp::handlers::dispatch_hook::BranchSync::default();
     let worktree_path_str = worktree_dir.display().to_string();
     // #2755: serialize reuse and fresh provision on the target path; journal + lock
     // remain outside the worktree so rollback cannot delete recovery state.
@@ -233,6 +198,41 @@ fn handle_checkout_repo_inner(home: &Path, args: &Value, instance_name: &str) ->
                 "branch": branch,
             });
         }
+        let src = Path::new(&source_path);
+        // #2703: omitted `from_ref` follows the repo default (`origin/<default_branch>`).
+        // #3023: resolve that fallback only when `expected_ref` is absent — else it is discarded.
+        let creation_ref = expected_ref.unwrap_or_else(|| {
+            args["from_ref"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("origin/{}", crate::git_helpers::default_branch(src)))
+        });
+        match crate::mcp::handlers::dispatch_hook::ensure_branch_exists_provisioned(
+            home,
+            src,
+            branch,
+            &creation_ref,
+            instance_name,
+        ) {
+            Ok(provision) => {
+                let created = provision.created;
+                auto_created_branch = created;
+                fetch_attempted = provision.fetch_attempted;
+                // #3546: the caller must learn this HERE — by the time it shows
+                // up in binding_state the tree is already in someone's hands.
+                base_from_stale_view = provision.base_from_stale_view;
+                branch_sync = provision.sync;
+                if checkout_purpose == Some(CheckoutPurpose::DisposableReview) && !created {
+                    return json!({
+                        "error": format!("disposable review branch '{branch}' was not created by this checkout"),
+                        "code": "disposable_review_requires_new_branch",
+                        "auto_created_branch": false,
+                        "branch": branch,
+                    });
+                }
+            }
+            Err(err) => return super::checkout_helpers::provision_error_response(err),
+        }
         if let Some(existing) = crate::binding::read(home, instance_name) {
             let same_branch = existing.get("branch").and_then(|v| v.as_str()) == Some(branch);
             let live_wt = existing
@@ -257,6 +257,7 @@ fn handle_checkout_repo_inner(home: &Path, args: &Value, instance_name: &str) ->
                         auto_created_branch,
                         fetch_attempted,
                         args["expected_head"].as_str(),
+                        &mut branch_sync,
                     );
                     // #6: echo expected_head/actual_head on idempotent reuse —
                     // re-read the actual HEAD from the worktree rather than
