@@ -151,7 +151,12 @@ fn ensure_branch_exists_body() -> String {
     // context-aware production implementation. Scanning the wrapper would
     // report "no validate_branch call" while the guard is present and running
     // one call away, which is a weaker invariant wearing a green light.
-    extract_fn_body(&text, "fn ensure_branch_exists_provisioned_with_context")
+    let mut body = extract_fn_body(&text, "fn ensure_branch_exists_provisioned_with_context");
+    // The branch-exists half (and its fetches) lives in the sibling module.
+    let sync_rs = mod_rs.with_file_name("branch_sync.rs");
+    let sync = std::fs::read_to_string(&sync_rs).expect("read dispatch_hook/branch_sync.rs");
+    body.push_str(&extract_fn_body(&sync, "fn refresh_existing"));
+    body
 }
 
 /// Extract the `{ ... }` body of the first function whose signature line

@@ -179,15 +179,20 @@ fn preflight_branch_authority(
 }
 
 /// Phase 5 — optional auto-bind lease (rejectable).
+type BoundLabels = (
+    Option<dispatch_hook::CiWatchOutcome>,
+    Option<dispatch_hook::BranchRelation>,
+);
+
 fn maybe_auto_bind_lease(
     home: &Path,
     args: &Value,
     target: &str,
     task_id: Option<&str>,
     review_class: ReviewClass,
-) -> Result<Option<dispatch_hook::CiWatchOutcome>, Value> {
+) -> Result<BoundLabels, Value> {
     let Some(branch) = args["branch"].as_str() else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let task_id_val = task_id.unwrap_or("");
 
@@ -209,7 +214,7 @@ fn maybe_auto_bind_lease(
         Some(armed_review_class),
         true,
     )
-    .map(|outcome| outcome.ci_watch)
+    .map(|outcome| (outcome.ci_watch, outcome.branch_relation))
     .map_err(|e| {
         let mut result = json!({"ok": false, "error": format!("dispatch rejected: {e}")});
         if e.code == dispatch_hook::ErrorCode::StaleWorktreeDir {
@@ -568,15 +573,16 @@ pub(crate) fn handle_delegate_task(
     } else {
         preflight_review_class
     };
-    let mut ci_watch = None;
+    let (mut ci_watch, mut branch_relation) = (None, None);
     if let Some(review_class) = branch_review_class {
         let outcome = if dispatch_should_skip_auto_bind(args) {
             maybe_auto_watch_without_bind(home, args, target, task_id_str, review_class)
+                .map(|watch| (watch, None))
         } else {
             maybe_auto_bind_lease(home, args, target, task_id_str, review_class)
         };
         match outcome {
-            Ok(outcome) => ci_watch = outcome,
+            Ok(outcome) => (ci_watch, branch_relation) = outcome,
             Err(e) => return e,
         }
     }
@@ -599,30 +605,15 @@ pub(crate) fn handle_delegate_task(
     let result = deliver_delegate(&ctx, runtime);
     let mut result = track_delegate_success(&ctx, result);
     if let Some(watch) = ci_watch {
-        let degraded = !watch.armed && is_ok_result(&result);
-        if let Some(obj) = result.as_object_mut() {
-            obj.insert(
-                "ci_watch".into(),
-                json!({
-                    "armed": watch.armed,
-                    "next_after_ci": watch.next_after_ci,
-                }),
-            );
-            if degraded {
-                obj.insert("degraded".into(), json!(true));
-                obj.insert(
-                    "warning".into(),
-                    json!({
-                        "code": "ci_watch_arm_failed",
-                        "remediation": "CI watch could not be armed for this dispatch; \
-                        run `ci action=watch` manually to enable CI-ready notifications",
-                    }),
-                );
-            }
-        }
+        response_labels::ci_watch(&mut result, &watch);
+    }
+    if let Some(relation) = branch_relation.filter(|_| is_ok_result(&result)) {
+        relation.annotate(&mut result);
     }
     result
 }
+
+mod response_labels;
 
 #[cfg(test)]
 mod tests;

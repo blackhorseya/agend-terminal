@@ -60,12 +60,12 @@ pub(super) fn verify(worktree: &Path, expected: &str) -> Result<(), DispatchErro
     ))
 }
 
-pub(super) fn restore_branch(source: &Path, branch: &str, prior_tip: Option<&str>) {
+/// Delete the branch this dispatch created, only while it still holds
+/// `created_tip`. An existing branch is never touched here: `BranchSync` restores
+/// whatever advance provisioning made.
+pub(super) fn delete_created_branch(source: &Path, branch: &str, created_tip: &str) {
     let branch_ref = format!("refs/heads/{branch}");
-    let args = match prior_tip {
-        Some(tip) => vec!["update-ref", branch_ref.as_str(), tip],
-        None => vec!["update-ref", "-d", branch_ref.as_str()],
-    };
+    let args = ["update-ref", "-d", branch_ref.as_str(), created_tip];
     let _ = crate::git_helpers::git_bypass(source, &args);
 }
 
@@ -77,7 +77,7 @@ pub(super) fn rollback_bound_worktree(
     branch: &str,
     worktree: &Path,
     workspace_as_worktree: bool,
-    prior_tip: Option<&str>,
+    created_tip: Option<&str>,
     permit: &super::LifecyclePermit,
 ) {
     let _ = crate::binding::unbind_with_permit(home, target, permit);
@@ -88,7 +88,9 @@ pub(super) fn rollback_bound_worktree(
         let _ =
             crate::git_helpers::git_bypass(source, &["worktree", "remove", "--force", &worktree]);
     }
-    restore_branch(source, branch, prior_tip);
+    if let Some(tip) = created_tip {
+        delete_created_branch(source, branch, tip);
+    }
 }
 
 fn error(code: ErrorCode, stage: Stage, message: String, raw: Option<String>) -> DispatchError {

@@ -266,6 +266,22 @@ pub(super) fn hit_expected_head_validation_hook() {
     });
 }
 
+/// JSON shape of a failed branch provision.
+pub(super) fn provision_error_response(
+    err: crate::mcp::handlers::dispatch_hook::DispatchError,
+) -> Value {
+    let mut e = json!({
+        "error": err.message,
+        "code": serde_json::to_value(err.code).unwrap_or(json!("unknown")),
+        "stage": serde_json::to_value(err.stage).unwrap_or(json!("unknown")),
+        "fetch_attempted": err.fetch_attempted,
+    });
+    if let Some(raw) = err.raw {
+        e["raw"] = json!(raw);
+    }
+    e
+}
+
 /// #6: optional exact-head precondition — BEFORE any branch creation so a
 /// mismatch returns a structured error with zero mutation.
 pub(super) fn validate_expected_head(

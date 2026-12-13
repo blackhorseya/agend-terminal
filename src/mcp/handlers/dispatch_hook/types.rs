@@ -28,6 +28,8 @@ pub struct DispatchOutcome {
     /// unresolved repository), while `Some` preserves the normalized chain
     /// targets echoed by the typed send response.
     pub ci_watch: Option<CiWatchOutcome>,
+    /// Set when an existing local branch was NOT moved to `origin/<branch>`.
+    pub branch_relation: Option<super::BranchRelation>,
 }
 
 /// Result of an attempted dispatch-time ci-watch arm.
