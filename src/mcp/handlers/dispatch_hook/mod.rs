@@ -1124,6 +1124,10 @@ pub(crate) fn resolve_review_assignment_repo(
 #[allow(clippy::unwrap_used)]
 mod tests;
 
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod branch_sync_tests;
+
 /// #1787: run an IDEMPOTENT git subprocess with bounded retry on transient
 /// failure. The #1784 windows-CI hang fix let the full suite run for the first
 /// time and surfaced intermittent transient failures of these dispatch-hook git
