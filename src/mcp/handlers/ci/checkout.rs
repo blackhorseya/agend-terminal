@@ -91,6 +91,8 @@ fn handle_checkout_repo_inner(home: &Path, args: &Value, instance_name: &str) ->
     let mut fetch_attempted = false;
     // #3546: false ⟺ this checkout made no claim about any base.
     let mut base_from_stale_view = false;
+    // Restores an advanced branch ref unless a success path settles it.
+    let mut branch_sync = crate::mcp::handlers::dispatch_hook::BranchSync::default();
     if bind {
         let src = Path::new(&source_path);
         // #2703: omitted `from_ref` follows the repo default (`origin/<default_branch>`).
@@ -115,6 +117,7 @@ fn handle_checkout_repo_inner(home: &Path, args: &Value, instance_name: &str) ->
                 // #3546: the caller must learn this HERE — by the time it shows
                 // up in binding_state the tree is already in someone's hands.
                 base_from_stale_view = provision.base_from_stale_view;
+                branch_sync = provision.sync;
                 if checkout_purpose == Some(CheckoutPurpose::DisposableReview) && !created {
                     return json!({
                         "error": format!("disposable review branch '{branch}' was not created by this checkout"),
@@ -124,18 +127,7 @@ fn handle_checkout_repo_inner(home: &Path, args: &Value, instance_name: &str) ->
                     });
                 }
             }
-            Err(err) => {
-                let mut e = json!({
-                    "error": err.message,
-                    "code": serde_json::to_value(err.code).unwrap_or(json!("unknown")),
-                    "stage": serde_json::to_value(err.stage).unwrap_or(json!("unknown")),
-                    "fetch_attempted": err.fetch_attempted,
-                });
-                if let Some(raw) = err.raw {
-                    e["raw"] = json!(raw);
-                }
-                return e;
-            }
+            Err(err) => return super::checkout_helpers::provision_error_response(err),
         }
     }
     // #1494: idempotent bind. If THIS agent already holds a binding on the SAME
@@ -281,7 +273,7 @@ fn handle_checkout_repo_inner(home: &Path, args: &Value, instance_name: &str) ->
                         reuse_resp["actual_head"] = json!(actual);
                         reuse_resp["expected_head"] = json!(expected);
                     }
-                    return reuse_resp;
+                    return branch_sync.settle(reuse_resp);
                 }
             }
             // #3550: the agent's global binding can block this provision —
@@ -701,7 +693,7 @@ fn handle_checkout_repo_inner(home: &Path, args: &Value, instance_name: &str) ->
                 args["expected_head"].as_str(),
                 Path::new(&worktree_path_str),
             );
-            resp
+            branch_sync.settle(resp)
         }
         Ok(o) => {
             super::checkout_helpers::rollback_auto_created_branch_if_needed(

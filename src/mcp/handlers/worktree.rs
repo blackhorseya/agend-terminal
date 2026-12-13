@@ -130,7 +130,7 @@ pub(crate) fn handle_bind_self(home: &Path, args: &Value, sender: &Option<Sender
         )
     };
     match dispatch_result {
-        Ok(_outcome) => {
+        Ok(outcome) => {
             // Successful bind: read back the worktree path from the binding
             // we just wrote so the response reflects authoritative state.
             // #2550 W3 Wave2: `bind_full` updates `binding::binding_index()`
@@ -152,6 +152,9 @@ pub(crate) fn handle_bind_self(home: &Path, args: &Value, sender: &Option<Sender
             // nothing happened.
             if let Some(action) = repair_action {
                 resp["repair_action"] = serde_json::to_value(action).unwrap_or(Value::Null);
+            }
+            if let Some(relation) = &outcome.branch_relation {
+                relation.annotate(&mut resp);
             }
             resp
         }

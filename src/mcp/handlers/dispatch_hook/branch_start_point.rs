@@ -4,7 +4,7 @@
 //! data-loss guard (prefer an existing `origin/<branch>` over `from_ref`) and its
 //! fail-closed state table live inline below, next to the code they govern.
 
-use super::{DispatchError, ErrorCode, SourceRepoTier, Stage, DISPATCH_FETCH_TIMEOUT};
+use super::{BranchSync, DispatchError, ErrorCode, SourceRepoTier, Stage, DISPATCH_FETCH_TIMEOUT};
 use std::path::Path;
 
 /// What provisioning did, and whether the base it used could be trusted.
@@ -20,7 +20,7 @@ use std::path::Path;
 /// green. State 3 of the table below stays fail-OPEN by design (an offline
 /// agent must still be able to start work); this flag is what makes it visible
 /// instead of silent.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(crate) struct BranchProvision {
     /// This call authored the local ref (vs. observing a pre-existing one).
     pub created: bool,
@@ -28,6 +28,8 @@ pub(crate) struct BranchProvision {
     pub fetch_attempted: bool,
     /// The base came from a remote-tracking ref this call could not refresh.
     pub base_from_stale_view: bool,
+    /// Pending ref advance on an existing branch — commit it or it is undone.
+    pub sync: BranchSync,
 }
 
 impl BranchProvision {
@@ -36,6 +38,7 @@ impl BranchProvision {
             created,
             fetch_attempted,
             base_from_stale_view: false,
+            sync: BranchSync::default(),
         }
     }
 }
@@ -130,6 +133,7 @@ pub(super) fn create_new_branch(
                     created: false,
                     fetch_attempted: work_fetch_ok,
                     base_from_stale_view: !work_fetch_ok,
+                    sync: BranchSync::default(),
                 });
             }
             Ok(o) if String::from_utf8_lossy(&o.stderr).contains("already exists") => {
@@ -322,6 +326,7 @@ pub(super) fn create_new_branch(
             created: true,
             fetch_attempted: create_fetched,
             base_from_stale_view,
+            sync: BranchSync::default(),
         }),
         Ok(o) => {
             let stderr = String::from_utf8_lossy(&o.stderr).to_string();

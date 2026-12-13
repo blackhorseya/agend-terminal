@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 mod auto_watch;
 mod branch_start_point;
+mod branch_sync;
 mod cleanup_trunk;
 mod exact_head;
 mod from_ref;
@@ -21,6 +22,7 @@ mod stale_dir;
 mod types;
 
 pub(crate) use branch_start_point::BranchProvision;
+pub(crate) use branch_sync::{BranchRelation, BranchSync};
 pub(crate) use from_ref::resolve_from_ref_remote; // CR-2026-06-14 extraction
 pub(crate) use github_ssh_alias::strip_github_ssh_alias;
 pub(crate) use provider_neutral_slug::derive_repo_slug_any_forge_pub;
@@ -403,10 +405,8 @@ pub(crate) fn dispatch_auto_bind_lease_with_source_and_chain(
     // `dispatch_hook/tests.rs` and `setup_git_repo_with_remote` in
     // `p0b_tests.rs` for the canonical fixture pattern).
     let reused = reuse_live_worktree.is_some(); // #2158: skip #869 ref-advance + gate rollback
-    let prior_branch_tip = expected_head
-        .as_ref()
-        .filter(|_| !reused)
-        .and_then(|_| exact_head::branch_tip(&source_repo, branch));
+                                                // Restores an advanced branch ref on every early return below.
+    let mut branch_sync = BranchSync::default();
     // #3546 R1 blocker 1: take the PROVISIONED view, not the back-compat tuple.
     // This is the path every `send kind=task` with a branch travels, and it hits
     // the same state-3 fail-open as `repo checkout` — an offline agent still gets
@@ -434,12 +434,18 @@ pub(crate) fn dispatch_auto_bind_lease_with_source_and_chain(
             target,
             Some(source_repo_tier),
         )?;
+        branch_sync = provision.sync;
         (
             provision.created,
             provision.fetch_attempted,
             provision.base_from_stale_view,
         )
     };
+
+    // CAS value for deleting a branch this dispatch created, should verify fail.
+    let created_tip = auto_created_branch
+        .then(|| exact_head::branch_tip(&source_repo, branch))
+        .flatten();
 
     stale_dir::preflight(
         home,
@@ -553,7 +559,7 @@ pub(crate) fn dispatch_auto_bind_lease_with_source_and_chain(
                             branch,
                             &wt_path,
                             workspace_b,
-                            prior_branch_tip.as_deref(),
+                            created_tip.as_deref(),
                             lifecycle_permit,
                         );
                         return Err(error);
@@ -650,6 +656,7 @@ pub(crate) fn dispatch_auto_bind_lease_with_source_and_chain(
         fetch_attempted,
         ci_watch_arm_failed,
         ci_watch,
+        branch_relation: branch_sync.commit(),
     })
 }
 
@@ -722,14 +729,16 @@ pub(crate) fn ensure_branch_exists(
     from_ref: &str,
     actor: &str,
 ) -> Result<(bool, bool), DispatchError> {
-    ensure_branch_exists_provisioned(home, source, branch, from_ref, actor)
-        .map(|p| (p.created, p.fetch_attempted))
+    ensure_branch_exists_provisioned(home, source, branch, from_ref, actor).map(|p| {
+        p.sync.commit();
+        (p.created, p.fetch_attempted)
+    })
 }
 
 /// in `ci::handle_checkout_repo`, #780) — both `repo checkout bind:true` and
 /// `dispatch_auto_bind_lease` route through here (#784 / d-20260514102305998399-0).
-/// Branch exists → fetch + `update-ref` so the local ref tracks the remote PR HEAD
-/// (#869); else `git branch <branch> <from_ref>` with a fetch-then-retry on an
+/// Branch exists → fetch + fast-forward to the remote PR HEAD (#869, never dropping
+/// local commits; see [`branch_sync`]); else `git branch <branch> <from_ref>` with a fetch-then-retry on an
 /// unresolved ref. Returns a [`BranchProvision`].
 ///
 /// BOTH the user-supplied `branch` and `from_ref` run through `validate_branch`
@@ -809,128 +818,13 @@ fn ensure_branch_exists_provisioned_with_context(
             .map(|o| o.status.success())
             .unwrap_or(false);
     if branch_exists {
-        // #869: the local ref may be stale from a prior dispatch cycle
-        // (r0 push → reviewer bind → r1 push observed this 3× across
-        // PR-B/PR-C/etc; local ref pinned at the r0 SHA, downstream
-        // `worktree::create` then lands the bound worktree at that
-        // stale SHA instead of the remote PR HEAD).
-        //
-        // Refresh `origin/<branch>` + fast-forward the local ref via
-        // `update-ref` BEFORE the lease so `worktree::create` reads
-        // the now-current ref. `update-ref` is an atomic ref write
-        // (no working-tree mutation, no checkout side-effects), safe
-        // even when the branch is checked out elsewhere — about to
-        // be replaced by this very lease anyway.
-        //
-        // Best-effort: `fetch` failure (network outage / fake-remote
-        // fixture) leaves `origin/<branch>` at its prior value; the
-        // update-ref still runs against whatever `refs/remotes/origin/
-        // <branch>` is present (defensible because at-least-as-fresh-as-
-        // local is the invariant we want). If `origin/<branch>` doesn't
-        // exist at all (branch never pushed), update-ref is skipped
-        // and the local ref is left untouched — dispatch then falls
-        // through to lease with the existing local SHA, matching the
-        // pre-fix behaviour for that edge case.
-        // #2047 scope fix: the WORKING branch lives on the push remote
-        // (`origin`), independent of `from_ref`'s base remote — keep origin here.
-        let fetch_out = crate::git_helpers::git_bypass_timeout(
+        return Ok(branch_sync::refresh_existing(
             source,
-            &["fetch", "origin", branch, "--quiet"],
-            DISPATCH_FETCH_TIMEOUT,
-        );
-        let fetched_ok = matches!(&fetch_out, Ok(o) if o.status.success());
-        let remote_branch_ref = format!("refs/remotes/origin/{branch}");
-        let remote_exists =
-            crate::git_helpers::git_bypass(source, &["rev-parse", "--verify", &remote_branch_ref])
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-        // #3546 R1 blocker 2: which fetch proves this branch's base is fresh
-        // depends on WHERE the base comes from, so the flag is decided per arm.
-        let base_from_stale_view;
-        if remote_exists {
-            // Base = `origin/<branch>`, refreshed by the #869 fetch above, so
-            // that fetch's result is exactly the right evidence here.
-            base_from_stale_view = !fetched_ok;
-            let _ = crate::git_helpers::git_bypass(
-                source,
-                &["update-ref", &branch_ref, &remote_branch_ref],
-            );
-        } else {
-            // #2107 (cheerc production repro): origin/<branch> is absent, so the
-            // #869 fast-forward above can't apply and `from_ref` was previously
-            // DEAD CODE on the branch-exists path — an existing branch stayed on
-            // its stale creation base even when the caller asked for a different
-            // `from_ref` (`repo checkout from_ref=origin/dev` landed on
-            // origin/main). Re-align the local ref to `from_ref`.
-            //
-            // FAST-FORWARD-ONLY (the load-bearing safety decision): re-align only
-            // when the current branch tip is an ANCESTOR of from_ref, so a
-            // divergent branch with unpushed work — e.g. an in-flight dispatch
-            // branch combined with the default `from_ref=origin/main` — is left
-            // untouched and never clobbered. A hard rebase of a divergent branch
-            // would need explicit force semantics and is deliberately out of
-            // scope. This also keeps every existing caller byte-identical: they
-            // pass `from_ref=origin/main` for a branch already at origin/main, so
-            // the ff is a no-op (the pre-#2107 "leave local untouched" contract).
-            //
-            // Refresh from_ref's remote ref first (mirrors the #1755 pre-create
-            // fetch) so the re-align lands on the current base, not a stale local
-            // copy. All steps best-effort; the returned `fetched_ok` stays the
-            // #869 working-branch fetch result (this from_ref fetch is internal).
-            // #3546: this is the fetch that refreshes the base actually used on
-            // this arm, so its result — not the #869 one — is what the staleness
-            // flag must be read from. It used to be discarded with `let _`.
-            // `true` when there is no remote branch to refresh (`from_ref` is a
-            // raw SHA): a literal commit cannot be a stale view of anything.
-            let mut from_ref_refreshed = true;
-            if let Some(rb) = from_ref_branch.as_deref() {
-                let out = crate::git_helpers::git_bypass_timeout(
-                    source,
-                    &["fetch", &remote, rb, "--quiet"],
-                    DISPATCH_FETCH_TIMEOUT,
-                );
-                from_ref_refreshed = matches!(&out, Ok(o) if o.status.success());
-            }
-            let ff_safe = crate::git_helpers::git_bypass(
-                source,
-                &["merge-base", "--is-ancestor", &branch_ref, from_ref],
-            )
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-            if ff_safe {
-                if let Ok(o) =
-                    crate::git_helpers::git_bypass(source, &["rev-parse", "--verify", from_ref])
-                {
-                    if o.status.success() {
-                        let from_sha = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                        if !from_sha.is_empty() {
-                            let _ = crate::git_helpers::git_bypass(
-                                source,
-                                &["update-ref", &branch_ref, &from_sha],
-                            );
-                        }
-                    }
-                }
-            }
-            // Claim staleness ONLY when this call actually re-based the branch
-            // off a ref it could not refresh. Without `ff_safe` the branch keeps
-            // the tip it already had — this call chose no base, so it asserts
-            // nothing, which is what a false flag means.
-            //
-            // This is the arm that produced the reviewer's P1 false positive: a
-            // branch that was never pushed makes `git fetch origin <branch>`
-            // fail no matter how reachable origin is, and the old
-            // `base_from_stale_view: !fetched_ok` turned that into a permanent
-            // "your base is stale" for every unpushed branch.
-            base_from_stale_view = ff_safe && !from_ref_refreshed;
-        }
-        return Ok(BranchProvision {
-            created: false,
-            // Unchanged: the pre-#3546 second tuple element is still the #869
-            // working-branch fetch result.
-            fetch_attempted: fetched_ok,
-            base_from_stale_view,
-        });
+            branch,
+            from_ref,
+            &remote,
+            from_ref_branch.as_deref(),
+        ));
     }
     // Local ref absent -> create it. Prefers an existing origin/<branch>
     // over from_ref (#t-83936-5 data-loss guard); the full rationale and the
